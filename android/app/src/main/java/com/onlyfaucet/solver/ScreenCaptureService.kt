@@ -85,7 +85,7 @@ class ScreenCaptureService : Service() {
         }
 
         val params = WindowManager.LayoutParams(
-            dp(300), dp(220), type,
+            dp(300), dp(280), type,
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
@@ -180,13 +180,17 @@ class ScreenCaptureService : Service() {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            canvas.drawRect(1f, 1f, width - 1f, height - 1f, borderPaint)
+            val selectionBottom = height - dp(60)
+            canvas.drawRect(1f, 1f, width - 1f, selectionBottom.toFloat(), borderPaint)
             val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-            canvas.drawCircle((width - dp(10)).toFloat(), (height - dp(10)).toFloat(), dp(5).toFloat(), handlePaint)
+            canvas.drawCircle((width - dp(10)).toFloat(), (selectionBottom - dp(10)).toFloat(), dp(5).toFloat(), handlePaint)
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            val nearHandle = event.x > width - dp(45) && event.y > height - dp(45)
+            val selectionBottom = height - dp(60)
+            val nearHandle = event.x > width - dp(45) &&
+                event.y > selectionBottom - dp(45) &&
+                event.y < selectionBottom + dp(10)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     lastRawX = event.rawX; lastRawY = event.rawY
@@ -200,7 +204,7 @@ class ScreenCaptureService : Service() {
                     val params = overlayParams ?: return true
                     if (resizing) {
                         params.width = (params.width + dx).coerceIn(dp(160), dp(900))
-                        params.height = (params.height + dy).coerceIn(dp(130), dp(900))
+                        params.height = (params.height + dy).coerceIn(dp(220), dp(900))
                     } else if (moving) {
                         params.x += dx
                         params.y += dy
