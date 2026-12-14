@@ -99,9 +99,9 @@ class ScreenCaptureService : Service() {
 
     private fun showOverlay(template: Boolean, name: String) {
         removeOverlay()
-        overlay = SelectionOverlay(this, if (template) "Sélectionner l’image modèle" else "Sélectionner la zone de recherche", {
+        overlay = SelectionOverlay(this, {
             captureSelection(template, name)
-        }, { removeOverlay() })
+        })
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         overlayParams = WindowManager.LayoutParams(dp(320), dp(280), type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = (width - dp(320)) / 2; y = (height - dp(280)) / 2 }
         wm.addView(overlay, overlayParams)
@@ -172,9 +172,9 @@ class ScreenCaptureService : Service() {
     private fun channel() { if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "Détection d’écran", NotificationManager.IMPORTANCE_LOW)) }
     private fun notification(text: String) = NotificationCompat.Builder(this, CHANNEL).setContentTitle("Image Detector").setContentText(text).setSmallIcon(android.R.drawable.ic_menu_camera).setOngoing(true).build()
 
-    private inner class SelectionOverlay(context: Context, title: String, private val capture: () -> Unit, private val cancel: () -> Unit) : FrameLayout(context) {
+    private inner class SelectionOverlay(context: Context, private val capture: () -> Unit) : FrameLayout(context) {
         private var lastX = 0f; private var lastY = 0f; private var resizing = false
-        init { setWillNotDraw(false); setBackgroundColor(Color.argb(35, 16, 185, 129)); val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)) }; box.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f)); val bar = LinearLayout(context).apply { gravity = Gravity.CENTER }; bar.addView(Button(context).apply { text = "✓ Capturer"; setOnClickListener { capture() } }, LinearLayout.LayoutParams(0, dp(52), 1f)); bar.addView(Button(context).apply { text = "✕ Annuler"; setOnClickListener { cancel() } }, LinearLayout.LayoutParams(0, dp(52), 1f)); box.addView(bar, LinearLayout.LayoutParams(-1, dp(58))); addView(box, LayoutParams(-1, -1)) }
+        init { setWillNotDraw(false); setBackgroundColor(Color.argb(35, 16, 185, 129)); val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)) }; box.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f)); val bar = LinearLayout(context).apply { gravity = Gravity.CENTER }; bar.addView(Button(context).apply { text = "✓"; contentDescription = "Valider la capture"; setOnClickListener { capture() } }, LinearLayout.LayoutParams(dp(52), dp(52))); box.addView(bar, LinearLayout.LayoutParams(-1, dp(58))); addView(box, LayoutParams(-1, -1)) }
         override fun onDraw(c: Canvas) { super.onDraw(c); val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(16, 185, 129); style = Paint.Style.STROKE; strokeWidth = dp(2).toFloat() }; val bottom = height - dp(60); c.drawRect(1f, 1f, width - 1f, bottom.toFloat(), p); c.drawCircle((width - dp(10)).toFloat(), (bottom - dp(10)).toFloat(), dp(5).toFloat(), Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }) }
         override fun onTouchEvent(e: MotionEvent): Boolean { val bottom = height - dp(60); val handle = e.x > width - dp(45) && e.y > bottom - dp(45) && e.y < bottom + dp(10); when (e.actionMasked) { MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; resizing = handle; return true }; MotionEvent.ACTION_MOVE -> { val p = overlayParams ?: return true; val dx = (e.rawX - lastX).toInt(); val dy = (e.rawY - lastY).toInt(); if (resizing) { p.width = (p.width + dx).coerceIn(dp(100), dp(1000)); p.height = (p.height + dy).coerceIn(dp(120), dp(1000)) } else { p.x += dx; p.y += dy }; wm.updateViewLayout(this, p); lastX = e.rawX; lastY = e.rawY; return true }; MotionEvent.ACTION_UP -> { resizing = false; return true } }; return true }
     }
