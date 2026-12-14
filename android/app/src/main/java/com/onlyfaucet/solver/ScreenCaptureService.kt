@@ -1,224 +1,143 @@
 package com.onlyfaucet.solver
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
-import android.content.Context
-import android.content.Intent
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
-import android.os.Build
-import android.os.IBinder
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.view.WindowManager
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.app.*
+import android.content.*
+import android.graphics.*
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.*
+import android.view.*
+import android.widget.*
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.Mat
+import org.opencv.core.Point
+import org.opencv.imgproc.Imgproc
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlin.math.roundToInt
 
 class ScreenCaptureService : Service() {
-    companion object {
-        private const val CHANNEL_ID = "screen_detector_channel"
-        private const val NOTIFICATION_ID = 4101
-    }
-
-    private var windowManager: WindowManager? = null
-    private var selectionOverlay: SelectionOverlay? = null
+    companion object { private const val CHANNEL = "screen_detector"; private const val NOTIFICATION = 4101; private const val FPS = 8L }
+    private lateinit var wm: WindowManager
+    private var projection: MediaProjection? = null
+    private var reader: ImageReader? = null
+    private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
+    private var overlay: SelectionOverlay? = null
     private var overlayParams: WindowManager.LayoutParams? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var detecting = false
+    private var templateId: String? = null
+    private var threshold = .8
+    private var delayMs = 1000
+    private var clickOnMatch = true
+    private var lastClick = 0L
+    private var width = 0
+    private var height = 0
 
-    override fun onCreate() {
-        super.onCreate()
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, notification("Prêt"))
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-    }
+    override fun onCreate() { super.onCreate(); wm = getSystemService(WINDOW_SERVICE) as WindowManager; channel() }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ScreenDetectorModule.ACTION_CAPTURE_TEMPLATE -> {
-                showSelectionOverlay("Sélectionner l’image modèle")
-                update("Ajustez le cadre puis appuyez sur Capturer")
+            ScreenDetectorModule.ACTION_CAPTURE_TEMPLATE, ScreenDetectorModule.ACTION_CAPTURE_REGION -> {
+                prepareProjection(intent); showOverlay(intent.action == ScreenDetectorModule.ACTION_CAPTURE_TEMPLATE, intent.getStringExtra("templateName") ?: "Image")
             }
-            ScreenDetectorModule.ACTION_CAPTURE_REGION -> {
-                showSelectionOverlay("Sélectionner la zone de recherche")
-                update("Ajustez le cadre puis appuyez sur Capturer")
+            ScreenDetectorModule.ACTION_START_DETECTION -> {
+                templateId = intent.getStringExtra("templateId"); threshold = intent.getDoubleExtra("threshold", .8); delayMs = intent.getIntExtra("delayMs", 1000); clickOnMatch = intent.getBooleanExtra("clickOnMatch", true)
+                prepareProjection(intent); startLoop()
             }
-            ScreenDetectorModule.ACTION_START_DETECTION -> update("Détection active")
-            ScreenDetectorModule.ACTION_STOP_DETECTION -> {
-                removeSelectionOverlay()
-                update("Détection arrêtée")
-                stopSelf()
-            }
+            ScreenDetectorModule.ACTION_STOP_DETECTION -> stopDetection()
         }
         return START_NOT_STICKY
     }
 
+    private fun prepareProjection(intent: Intent) {
+        val data = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra("projectionData", Intent::class.java) else @Suppress("DEPRECATION") intent.getParcelableExtra("projectionData")
+        val code = intent.getIntExtra("projectionCode", -1)
+        if (projection == null && data != null && code > 0) {
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projection = manager.getMediaProjection(code, data)
+            val metrics = resources.displayMetrics; width = metrics.widthPixels; height = metrics.heightPixels
+            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            virtualDisplay = projection?.createVirtualDisplay("ImageDetector", width, height, metrics.densityDpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
+        }
+        if (projection != null) startForeground(NOTIFICATION, notification("Capture d’écran active"))
+    }
+
+    private fun showOverlay(template: Boolean, name: String) {
+        removeOverlay()
+        overlay = SelectionOverlay(this, if (template) "Sélectionner l’image modèle" else "Sélectionner la zone de recherche", {
+            val rect = currentRect(); if (template) saveTemplate(rect, name) else saveRegion(rect); removeOverlay()
+        }, { removeOverlay() })
+        val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        overlayParams = WindowManager.LayoutParams(dp(320), dp(280), type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = (width - dp(320)) / 2; y = (height - dp(280)) / 2 }
+        wm.addView(overlay, overlayParams)
+    }
+
+    private fun currentRect(): Rect { val p = overlayParams!!; return Rect(p.x, p.y, p.x + overlay!!.width, p.y + overlay!!.height - dp(60)) }
+
+    private fun latestBitmap(): Bitmap? {
+        val image = reader?.acquireLatestImage() ?: return null
+        return try { imageToBitmap(image) } finally { image.close() }
+    }
+
+    private fun imageToBitmap(image: Image): Bitmap {
+        val plane = image.planes[0]; val buffer = plane.buffer; val pixelStride = plane.pixelStride; val rowStride = plane.rowStride; val rowPadding = rowStride - pixelStride * image.width
+        val bitmap = Bitmap.createBitmap(image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888); bitmap.copyPixelsFromBuffer(buffer)
+        return if (bitmap.width != image.width) Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height) else bitmap
+    }
+
+    private fun crop(bitmap: Bitmap, rect: Rect): Bitmap? { val l = rect.left.coerceIn(0, bitmap.width - 1); val t = rect.top.coerceIn(0, bitmap.height - 1); val r = rect.right.coerceIn(l + 1, bitmap.width); val b = rect.bottom.coerceIn(t + 1, bitmap.height); return Bitmap.createBitmap(bitmap, l, t, r - l, b - t) }
+
+    private fun saveTemplate(rect: Rect, name: String) {
+        val bitmap = latestBitmap() ?: return broadcastError("Capture d’écran indisponible")
+        val cropped = crop(bitmap, rect) ?: return broadcastError("Zone invalide")
+        val id = UUID.randomUUID().toString(); val dir = File(filesDir, "templates").apply { mkdirs() }; val file = File(dir, "$id.png")
+        FileOutputStream(file).use { cropped.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val item = JSONObject().apply { put("id", id); put("name", name); put("uri", Uri.fromFile(file).toString()); put("previewUri", Uri.fromFile(file).toString()); put("width", cropped.width); put("height", cropped.height) }
+        val prefs = getSharedPreferences("screen_detector", 0); val array = JSONArray(prefs.getString("templates", "[]") ?: "[]"); array.put(item); prefs.edit().putString("templates", array.toString()).apply()
+        sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_TEMPLATE_SAVED).setPackage(packageName).apply { putExtra("id", id); putExtra("name", name); putExtra("uri", Uri.fromFile(file).toString()); putExtra("previewUri", Uri.fromFile(file).toString()); putExtra("width", cropped.width); putExtra("height", cropped.height) })
+    }
+
+    private fun saveRegion(rect: Rect) { getSharedPreferences("screen_detector", 0).edit().putInt("regionLeft", rect.left).putInt("regionTop", rect.top).putInt("regionRight", rect.right).putInt("regionBottom", rect.bottom).apply() }
+
+    private fun startLoop() { if (detecting) return; if (!OpenCVLoader.initDebug()) return broadcastError("OpenCV n’est pas disponible") ; detecting = true; sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_STARTED).setPackage(packageName)); handler.post(detectRunnable) }
+
+    private val detectRunnable = object : Runnable { override fun run() { if (!detecting) return; detectOnce(); handler.postDelayed(this, delayMs.toLong().coerceAtLeast(100)) } }
+
+    private fun detectOnce() {
+        val id = templateId ?: return; val item = findTemplate(id) ?: return; val file = File(Uri.parse(item.optString("uri")).path ?: return); val template = BitmapFactory.decodeFile(file.path) ?: return; val screen = latestBitmap() ?: return
+        val region = Rect(getSharedPreferences("screen_detector", 0).getInt("regionLeft", 0), getSharedPreferences("screen_detector", 0).getInt("regionTop", 0), getSharedPreferences("screen_detector", 0).getInt("regionRight", screen.width), getSharedPreferences("screen_detector", 0).getInt("regionBottom", screen.height)); val scene = crop(screen, region) ?: return
+        val a = Mat(); val b = Mat(); val result = Mat(); Utils.bitmapToMat(template, a); Utils.bitmapToMat(scene, b); Imgproc.cvtColor(a, a, Imgproc.COLOR_RGBA2GRAY); Imgproc.cvtColor(b, b, Imgproc.COLOR_RGBA2GRAY)
+        if (b.width() < a.width() || b.height() < a.height()) { a.release(); b.release(); return }
+        Imgproc.matchTemplate(b, a, result, Imgproc.TM_CCOEFF_NORMED); val mm = Core.minMaxLoc(result); val found = mm.maxVal >= threshold; val x = if (found) region.left + mm.maxLoc.x.roundToInt() + template.width / 2 else -1; val y = if (found) region.top + mm.maxLoc.y.roundToInt() + template.height / 2 else -1
+        broadcastResult(found, mm.maxVal, x, y); if (found && clickOnMatch && System.currentTimeMillis() - lastClick >= delayMs) { lastClick = System.currentTimeMillis(); ScreenAccessibilityService.tap(x, y) }; a.release(); b.release(); result.release()
+    }
+
+    private fun findTemplate(id: String): JSONObject? { val array = JSONArray(getSharedPreferences("screen_detector", 0).getString("templates", "[]") ?: "[]"); for (i in 0 until array.length()) if (array.getJSONObject(i).optString("id") == id) return array.getJSONObject(i); return null }
+    private fun broadcastResult(found: Boolean, score: Double, x: Int, y: Int) { sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_RESULT).setPackage(packageName).apply { putExtra("found", found); putExtra("score", score); putExtra("x", x); putExtra("y", y) }) }
+    private fun broadcastError(message: String) { sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_ERROR).setPackage(packageName).putExtra("message", message)) }
+    private fun stopDetection() { detecting = false; handler.removeCallbacks(detectRunnable); sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_STOPPED).setPackage(packageName)); stopCapture(); stopSelf() }
+    private fun stopCapture() { virtualDisplay?.release(); reader?.close(); projection?.stop(); virtualDisplay = null; reader = null; projection = null }
+    private fun removeOverlay() { overlay?.let { try { wm.removeView(it) } catch (_: Exception) {} }; overlay = null; overlayParams = null }
+    override fun onDestroy() { detecting = false; handler.removeCallbacksAndMessages(null); removeOverlay(); stopCapture(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun channel() { if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "Détection d’écran", NotificationManager.IMPORTANCE_LOW)) }
+    private fun notification(text: String) = NotificationCompat.Builder(this, CHANNEL).setContentTitle("Image Detector").setContentText(text).setSmallIcon(android.R.drawable.ic_menu_camera).setOngoing(true).build()
 
-    private fun showSelectionOverlay(title: String) {
-        removeSelectionOverlay()
-
-        val overlay = SelectionOverlay(this, title,
-            onCapture = {
-                removeSelectionOverlay()
-                update("Cadre confirmé — capture MediaProjection à connecter")
-            },
-            onCancel = {
-                removeSelectionOverlay()
-                update("Sélection annulée")
-            }
-        )
-
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        val params = WindowManager.LayoutParams(
-            dp(300), dp(280), type,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-            x = 0
-            y = 0
-        }
-
-        selectionOverlay = overlay
-        overlayParams = params
-        windowManager?.addView(overlay, params)
-    }
-
-    private fun removeSelectionOverlay() {
-        selectionOverlay?.let { view ->
-            try { windowManager?.removeView(view) } catch (_: Exception) { }
-        }
-        selectionOverlay = null
-        overlayParams = null
-    }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun notification(text: String): Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-        .setContentTitle("Image Detector")
-        .setContentText(text)
-        .setSmallIcon(android.R.drawable.ic_menu_camera)
-        .setOngoing(true)
-        .build()
-
-    private fun update(text: String) {
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Détection d’écran", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-    }
-
-    private inner class SelectionOverlay(
-        context: Context,
-        title: String,
-        private val onCapture: () -> Unit,
-        private val onCancel: () -> Unit
-    ) : FrameLayout(context) {
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(16, 185, 129)
-            style = Paint.Style.STROKE
-            strokeWidth = dp(2).toFloat()
-        }
-        private var resizing = false
-        private var moving = false
-        private var lastRawX = 0f
-        private var lastRawY = 0f
-
-        init {
-            setWillNotDraw(false)
-            setBackgroundColor(Color.argb(35, 16, 185, 129))
-            val content = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-            }
-            val label = TextView(context).apply {
-                text = title
-                setTextColor(Color.WHITE)
-                textSize = 14f
-                setBackgroundColor(Color.argb(190, 15, 23, 42))
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-            }
-            val buttons = LinearLayout(context).apply {
-                gravity = Gravity.CENTER
-            }
-            val capture = Button(context).apply {
-                text = "✓ Capturer"
-                setOnClickListener { onCapture() }
-            }
-            val cancel = Button(context).apply {
-                text = "✕ Annuler"
-                setOnClickListener { onCancel() }
-            }
-            buttons.addView(capture, LinearLayout.LayoutParams(0, dp(48), 1f))
-            buttons.addView(cancel, LinearLayout.LayoutParams(0, dp(48), 1f))
-            content.addView(label, LinearLayout.LayoutParams(-1, dp(48)))
-            content.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-            content.addView(buttons, LinearLayout.LayoutParams(-1, dp(52)))
-            addView(content, LayoutParams(-1, -1))
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val selectionBottom = height - dp(60)
-            canvas.drawRect(1f, 1f, width - 1f, selectionBottom.toFloat(), borderPaint)
-            val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-            canvas.drawCircle((width - dp(10)).toFloat(), (selectionBottom - dp(10)).toFloat(), dp(5).toFloat(), handlePaint)
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            val selectionBottom = height - dp(60)
-            val nearHandle = event.x > width - dp(45) &&
-                event.y > selectionBottom - dp(45) &&
-                event.y < selectionBottom + dp(10)
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lastRawX = event.rawX; lastRawY = event.rawY
-                    resizing = nearHandle
-                    moving = !nearHandle
-                    return true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - lastRawX).toInt()
-                    val dy = (event.rawY - lastRawY).toInt()
-                    val params = overlayParams ?: return true
-                    if (resizing) {
-                        params.width = (params.width + dx).coerceIn(dp(160), dp(900))
-                        params.height = (params.height + dy).coerceIn(dp(220), dp(900))
-                    } else if (moving) {
-                        params.x += dx
-                        params.y += dy
-                    }
-                    windowManager?.updateViewLayout(this, params)
-                    lastRawX = event.rawX; lastRawY = event.rawY
-                    return true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    resizing = false; moving = false
-                    return true
-                }
-            }
-            return true
-        }
+    private inner class SelectionOverlay(context: Context, title: String, private val capture: () -> Unit, private val cancel: () -> Unit) : FrameLayout(context) {
+        private var lastX = 0f; private var lastY = 0f; private var resizing = false
+        init { setWillNotDraw(false); setBackgroundColor(Color.argb(35, 16, 185, 129)); val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)) }; box.addView(TextView(context).apply { text = title; setTextColor(Color.WHITE); textSize = 14f; setBackgroundColor(Color.argb(210, 15, 23, 42)); setPadding(dp(8), dp(6), dp(8), dp(6)) }, LinearLayout.LayoutParams(-1, dp(44))); box.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f)); val bar = LinearLayout(context).apply { gravity = Gravity.CENTER }; bar.addView(Button(context).apply { text = "✓ Capturer"; setOnClickListener { capture() } }, LinearLayout.LayoutParams(0, dp(52), 1f)); bar.addView(Button(context).apply { text = "✕ Annuler"; setOnClickListener { cancel() } }, LinearLayout.LayoutParams(0, dp(52), 1f)); box.addView(bar, LinearLayout.LayoutParams(-1, dp(58))); addView(box, LayoutParams(-1, -1)) }
+        override fun onDraw(c: Canvas) { super.onDraw(c); val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(16, 185, 129); style = Paint.Style.STROKE; strokeWidth = dp(2).toFloat() }; val bottom = height - dp(60); c.drawRect(1f, 1f, width - 1f, bottom.toFloat(), p); c.drawCircle((width - dp(10)).toFloat(), (bottom - dp(10)).toFloat(), dp(5).toFloat(), Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }) }
+        override fun onTouchEvent(e: MotionEvent): Boolean { val bottom = height - dp(60); val handle = e.x > width - dp(45) && e.y > bottom - dp(45) && e.y < bottom + dp(10); when (e.actionMasked) { MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; resizing = handle; return true }; MotionEvent.ACTION_MOVE -> { val p = overlayParams ?: return true; val dx = (e.rawX - lastX).toInt(); val dy = (e.rawY - lastY).toInt(); if (resizing) { p.width = (p.width + dx).coerceIn(dp(180), dp(1000)); p.height = (p.height + dy).coerceIn(dp(220), dp(1000)) } else { p.x += dx; p.y += dy }; wm.updateViewLayout(this, p); lastX = e.rawX; lastY = e.rawY; return true }; MotionEvent.ACTION_UP -> { resizing = false; return true } }; return true }
     }
 }

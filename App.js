@@ -199,6 +199,18 @@ export default function App() {
     }
   };
 
+  const openAccessibilitySettings = async () => {
+    if (!ScreenDetector?.openAccessibilitySettings) {
+      showNativeUnavailable();
+      return;
+    }
+    try {
+      await ScreenDetector.openAccessibilitySettings();
+    } catch (error) {
+      handleNativeError({ message: error.message });
+    }
+  };
+
   const deleteTemplate = (template) => {
     Alert.alert(
       'Supprimer cette image ?',
@@ -333,6 +345,10 @@ export default function App() {
                 <Text style={styles.buttonText}>
                   {isDetecting ? 'Arrêter la détection' : 'Lancer la détection'}
                 </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.secondaryButton} onPress={openAccessibilitySettings}>
+                <Text style={styles.buttonText}>Activer les clics Android</Text>
               </TouchableOpacity>
 
               {lastDetection && (
