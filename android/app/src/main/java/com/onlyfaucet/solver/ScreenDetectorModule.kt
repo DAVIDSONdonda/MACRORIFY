@@ -122,19 +122,6 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
     }
 
     @ReactMethod
-    fun startMacro(json: String, repeat: Int, promise: Promise) {
-        if (!ScreenAccessibilityService.isAvailable()) {
-            promise.reject("ACCESSIBILITY_REQUIRED", "Activez le service d’accessibilité Android avant de lancer une macro.")
-            return
-        }
-        if (ScreenAccessibilityService.startMacro(json, repeat)) promise.resolve(null)
-        else promise.reject("MACRO_START_ERROR", "Impossible de démarrer la macro.")
-    }
-
-    @ReactMethod
-    fun stopMacro(promise: Promise) { ScreenAccessibilityService.stopMacro(); promise.resolve(null) }
-
-    @ReactMethod
     fun startTemplateCapture(options: ReadableMap, promise: Promise) {
         if (!checkOverlay(promise)) return
         pendingTemplateName = if (options.hasKey("name")) options.getString("name") ?: "Image" else "Image"
