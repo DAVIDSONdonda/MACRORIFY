@@ -100,11 +100,24 @@ class ScreenCaptureService : Service() {
     private fun showOverlay(template: Boolean, name: String) {
         removeOverlay()
         overlay = SelectionOverlay(this, if (template) "Sélectionner l’image modèle" else "Sélectionner la zone de recherche", {
-            val rect = currentRect(); if (template) saveTemplate(rect, name) else saveRegion(rect); removeOverlay()
+            captureSelection(template, name)
         }, { removeOverlay() })
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         overlayParams = WindowManager.LayoutParams(dp(320), dp(280), type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = (width - dp(320)) / 2; y = (height - dp(280)) / 2 }
         wm.addView(overlay, overlayParams)
+    }
+
+    private fun captureSelection(template: Boolean, name: String) {
+        // Mémoriser la zone puis retirer immédiatement l’overlay : son titre,
+        // son cadre et ses boutons ne doivent jamais apparaître dans l’image.
+        val rect = currentRect()
+        removeOverlay()
+        if (!template) {
+            saveRegion(rect)
+            return
+        }
+        // Laisser le temps à MediaProjection de recevoir une image sans overlay.
+        handler.postDelayed({ saveTemplate(rect, name) }, 150)
     }
 
     private fun currentRect(): Rect { val p = overlayParams!!; return Rect(p.x, p.y, p.x + overlay!!.width, p.y + overlay!!.height - dp(60)) }
@@ -163,6 +176,6 @@ class ScreenCaptureService : Service() {
         private var lastX = 0f; private var lastY = 0f; private var resizing = false
         init { setWillNotDraw(false); setBackgroundColor(Color.argb(35, 16, 185, 129)); val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)) }; box.addView(TextView(context).apply { text = title; setTextColor(Color.WHITE); textSize = 14f; setBackgroundColor(Color.argb(210, 15, 23, 42)); setPadding(dp(8), dp(6), dp(8), dp(6)) }, LinearLayout.LayoutParams(-1, dp(44))); box.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f)); val bar = LinearLayout(context).apply { gravity = Gravity.CENTER }; bar.addView(Button(context).apply { text = "✓ Capturer"; setOnClickListener { capture() } }, LinearLayout.LayoutParams(0, dp(52), 1f)); bar.addView(Button(context).apply { text = "✕ Annuler"; setOnClickListener { cancel() } }, LinearLayout.LayoutParams(0, dp(52), 1f)); box.addView(bar, LinearLayout.LayoutParams(-1, dp(58))); addView(box, LayoutParams(-1, -1)) }
         override fun onDraw(c: Canvas) { super.onDraw(c); val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(16, 185, 129); style = Paint.Style.STROKE; strokeWidth = dp(2).toFloat() }; val bottom = height - dp(60); c.drawRect(1f, 1f, width - 1f, bottom.toFloat(), p); c.drawCircle((width - dp(10)).toFloat(), (bottom - dp(10)).toFloat(), dp(5).toFloat(), Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }) }
-        override fun onTouchEvent(e: MotionEvent): Boolean { val bottom = height - dp(60); val handle = e.x > width - dp(45) && e.y > bottom - dp(45) && e.y < bottom + dp(10); when (e.actionMasked) { MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; resizing = handle; return true }; MotionEvent.ACTION_MOVE -> { val p = overlayParams ?: return true; val dx = (e.rawX - lastX).toInt(); val dy = (e.rawY - lastY).toInt(); if (resizing) { p.width = (p.width + dx).coerceIn(dp(180), dp(1000)); p.height = (p.height + dy).coerceIn(dp(220), dp(1000)) } else { p.x += dx; p.y += dy }; wm.updateViewLayout(this, p); lastX = e.rawX; lastY = e.rawY; return true }; MotionEvent.ACTION_UP -> { resizing = false; return true } }; return true }
+        override fun onTouchEvent(e: MotionEvent): Boolean { val bottom = height - dp(60); val handle = e.x > width - dp(45) && e.y > bottom - dp(45) && e.y < bottom + dp(10); when (e.actionMasked) { MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; resizing = handle; return true }; MotionEvent.ACTION_MOVE -> { val p = overlayParams ?: return true; val dx = (e.rawX - lastX).toInt(); val dy = (e.rawY - lastY).toInt(); if (resizing) { p.width = (p.width + dx).coerceIn(dp(100), dp(1000)); p.height = (p.height + dy).coerceIn(dp(120), dp(1000)) } else { p.x += dx; p.y += dy }; wm.updateViewLayout(this, p); lastX = e.rawX; lastY = e.rawY; return true }; MotionEvent.ACTION_UP -> { resizing = false; return true } }; return true }
     }
 }
