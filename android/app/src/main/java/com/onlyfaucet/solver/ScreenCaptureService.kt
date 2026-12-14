@@ -130,7 +130,7 @@ class ScreenCaptureService : Service() {
             return
         }
         // Laisser le temps à MediaProjection de recevoir une image sans overlay.
-        handler.postDelayed({ saveTemplate(rect, name) }, 150)
+        handler.postDelayed({ saveTemplate(rect, name) }, 300)
     }
 
     private fun currentRect(): Rect { val p = overlayParams!!; return Rect(p.x, p.y, p.x + p.width, p.y + p.height) }
@@ -148,9 +148,20 @@ class ScreenCaptureService : Service() {
 
     private fun crop(bitmap: Bitmap, rect: Rect): Bitmap? { val l = rect.left.coerceIn(0, bitmap.width - 1); val t = rect.top.coerceIn(0, bitmap.height - 1); val r = rect.right.coerceIn(l + 1, bitmap.width); val b = rect.bottom.coerceIn(t + 1, bitmap.height); return Bitmap.createBitmap(bitmap, l, t, r - l, b - t) }
 
+    private fun screenRectToBitmap(rect: Rect, bitmap: Bitmap): Rect {
+        val scaleX = bitmap.width.toFloat() / width.coerceAtLeast(1)
+        val scaleY = bitmap.height.toFloat() / height.coerceAtLeast(1)
+        return Rect(
+            (rect.left * scaleX).roundToInt(),
+            (rect.top * scaleY).roundToInt(),
+            (rect.right * scaleX).roundToInt(),
+            (rect.bottom * scaleY).roundToInt()
+        )
+    }
+
     private fun saveTemplate(rect: Rect, name: String) {
         val bitmap = latestBitmap() ?: return broadcastError("Capture d’écran indisponible")
-        val cropped = crop(bitmap, rect) ?: return broadcastError("Zone invalide")
+        val cropped = crop(bitmap, screenRectToBitmap(rect, bitmap)) ?: return broadcastError("Zone invalide")
         val id = UUID.randomUUID().toString(); val dir = File(filesDir, "templates").apply { mkdirs() }; val file = File(dir, "$id.png")
         FileOutputStream(file).use { cropped.compress(Bitmap.CompressFormat.PNG, 100, it) }
         val item = JSONObject().apply { put("id", id); put("name", name); put("uri", Uri.fromFile(file).toString()); put("previewUri", Uri.fromFile(file).toString()); put("width", cropped.width); put("height", cropped.height) }
