@@ -34,8 +34,6 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
     private var overlay: SelectionOverlay? = null
     private var overlayParams: WindowManager.LayoutParams? = null
-    private var confirmButton: Button? = null
-    private var confirmButtonParams: WindowManager.LayoutParams? = null
     private val handler = Handler(Looper.getMainLooper())
     private var detecting = false
     private var templateId: String? = null
@@ -105,35 +103,59 @@ class ScreenCaptureService : Service() {
             captureSelection(template, name)
         })
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        overlayParams = WindowManager.LayoutParams(dp(320), dp(280), type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = (width - dp(320)) / 2; y = (height - dp(280)) / 2 }
+        overlayParams = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
         wm.addView(overlay, overlayParams)
-        confirmButton = Button(this).apply {
-            text = "✓"
-            contentDescription = "Valider la capture"
-            setOnClickListener { captureSelection(template, name) }
-        }
-        confirmButtonParams = WindowManager.LayoutParams(dp(52), dp(52), type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = overlayParams!!.x + (overlayParams!!.width - dp(52)) / 2
-            y = overlayParams!!.y + overlayParams!!.height + dp(8)
-        }
-        wm.addView(confirmButton, confirmButtonParams)
     }
 
     private fun captureSelection(template: Boolean, name: String) {
-        // Mémoriser la zone puis retirer immédiatement l’overlay : son titre,
-        // son cadre et ses boutons ne doivent jamais apparaître dans l’image.
-        val rect = currentRect()
+        val rect = overlay?.selectionRect ?: return
         removeOverlay()
         if (!template) {
             saveRegion(rect)
             return
         }
-        // Laisser le temps à MediaProjection de recevoir une image sans overlay.
-        handler.postDelayed({ saveTemplate(rect, name) }, 300)
+        // Recréer la surface après le retrait de l’overlay, puis attendre une
+        // image réellement disponible comme dans AUTO.
+        handler.postDelayed({ beginCapture(rect, name, 0) }, 180)
     }
 
-    private fun currentRect(): Rect { val p = overlayParams!!; return Rect(p.x, p.y, p.x + p.width, p.y + p.height) }
+    private fun beginCapture(rect: Rect, name: String, attempt: Int) {
+        try {
+            virtualDisplay?.release()
+            reader?.close()
+            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            virtualDisplay = projection?.createVirtualDisplay("VisualCapture", width, height, resources.displayMetrics.densityDpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
+            handler.postDelayed({ readCaptureImage(rect, name, attempt) }, 350)
+        } catch (e: Exception) {
+            broadcastError(e.message ?: "Capture impossible")
+        }
+    }
+
+    private fun readCaptureImage(rect: Rect, name: String, attempt: Int) {
+        val image = reader?.acquireLatestImage()
+        if (image == null) {
+            if (attempt < 10) handler.postDelayed({ readCaptureImage(rect, name, attempt + 1) }, 100)
+            else broadcastError("Capture impossible")
+            return
+        }
+        try {
+            val bitmap = imageToBitmap(image)
+            val cropRect = Rect(rect.left.coerceIn(0, bitmap.width - 1), rect.top.coerceIn(0, bitmap.height - 1), rect.right.coerceIn(1, bitmap.width), rect.bottom.coerceIn(1, bitmap.height))
+            if (cropRect.right <= cropRect.left || cropRect.bottom <= cropRect.top) {
+                broadcastError("Zone invalide")
+                return
+            }
+            val cropped = Bitmap.createBitmap(bitmap, cropRect.left, cropRect.top, cropRect.width(), cropRect.height())
+            saveTemplateBitmap(cropped, name)
+            cropped.recycle()
+            bitmap.recycle()
+            stopSelf()
+        } catch (e: Exception) {
+            broadcastError(e.message ?: "Capture impossible")
+        } finally {
+            image.close()
+        }
+    }
 
     private fun latestBitmap(): Bitmap? {
         val image = reader?.acquireLatestImage() ?: return null
@@ -159,9 +181,7 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    private fun saveTemplate(rect: Rect, name: String) {
-        val bitmap = latestBitmap() ?: return broadcastError("Capture d’écran indisponible")
-        val cropped = crop(bitmap, screenRectToBitmap(rect, bitmap)) ?: return broadcastError("Zone invalide")
+    private fun saveTemplateBitmap(cropped: Bitmap, name: String) {
         val id = UUID.randomUUID().toString(); val dir = File(filesDir, "templates").apply { mkdirs() }; val file = File(dir, "$id.png")
         FileOutputStream(file).use { cropped.compress(Bitmap.CompressFormat.PNG, 100, it) }
         val item = JSONObject().apply { put("id", id); put("name", name); put("uri", Uri.fromFile(file).toString()); put("previewUri", Uri.fromFile(file).toString()); put("width", cropped.width); put("height", cropped.height) }
@@ -190,9 +210,6 @@ class ScreenCaptureService : Service() {
     private fun stopDetection() { detecting = false; handler.removeCallbacks(detectRunnable); sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_STOPPED).setPackage(packageName)); stopCapture(); stopSelf() }
     private fun stopCapture() { virtualDisplay?.release(); reader?.close(); projection?.stop(); virtualDisplay = null; reader = null; projection = null }
     private fun removeOverlay() {
-        confirmButton?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        confirmButton = null
-        confirmButtonParams = null
         overlay?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         overlay = null
         overlayParams = null
@@ -203,10 +220,39 @@ class ScreenCaptureService : Service() {
     private fun channel() { if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "Détection d’écran", NotificationManager.IMPORTANCE_LOW)) }
     private fun notification(text: String) = NotificationCompat.Builder(this, CHANNEL).setContentTitle("Image Detector").setContentText(text).setSmallIcon(android.R.drawable.ic_menu_camera).setOngoing(true).build()
 
-    private inner class SelectionOverlay(context: Context, private val capture: () -> Unit) : FrameLayout(context) {
-        private var lastX = 0f; private var lastY = 0f; private var resizing = false
-        init { setWillNotDraw(false); setBackgroundColor(Color.argb(35, 16, 185, 129)); setClipChildren(false) }
-        override fun onDraw(c: Canvas) { super.onDraw(c); val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(16, 185, 129); style = Paint.Style.STROKE; strokeWidth = dp(2).toFloat() }; c.drawRect(1f, 1f, width - 1f, height - 1f, p); c.drawCircle((width - dp(10)).toFloat(), (height - dp(10)).toFloat(), dp(5).toFloat(), Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }) }
-        override fun onTouchEvent(e: MotionEvent): Boolean { val handle = e.x > width - dp(45) && e.y > height - dp(45); when (e.actionMasked) { MotionEvent.ACTION_DOWN -> { lastX = e.rawX; lastY = e.rawY; resizing = handle; return true }; MotionEvent.ACTION_MOVE -> { val p = overlayParams ?: return true; val dx = (e.rawX - lastX).toInt(); val dy = (e.rawY - lastY).toInt(); if (resizing) { p.width = (p.width + dx).coerceAtLeast(1).coerceAtMost((this@ScreenCaptureService.width - p.x).coerceAtLeast(1)); p.height = (p.height + dy).coerceAtLeast(1).coerceAtMost((this@ScreenCaptureService.height - p.y).coerceAtLeast(1)) } else { p.x += dx; p.y += dy }; wm.updateViewLayout(this, p); confirmButtonParams?.let { button -> button.x = p.x + (p.width - dp(52)) / 2; button.y = p.y + p.height + dp(8); confirmButton?.let { wm.updateViewLayout(it, button) } }; lastX = e.rawX; lastY = e.rawY; return true }; MotionEvent.ACTION_UP -> { resizing = false; return true } }; return true }
+    private inner class SelectionOverlay(context: Context, private val capture: () -> Unit) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val check = Paint(Paint.ANTI_ALIAS_FLAG)
+        var selectionRect = Rect(
+            (this@ScreenCaptureService.width * 0.2f).roundToInt(),
+            (this@ScreenCaptureService.height * 0.25f).roundToInt(),
+            (this@ScreenCaptureService.width * 0.8f).roundToInt(),
+            (this@ScreenCaptureService.height * 0.65f).roundToInt()
+        )
+        private var downX = 0f; private var downY = 0f; private var startRect = Rect(); private var touchMode = 0
+
+        init { setLayerType(View.LAYER_TYPE_SOFTWARE, null); check.color = Color.WHITE; check.textSize = dp(34).toFloat() }
+
+        override fun onDraw(c: Canvas) {
+            paint.style = Paint.Style.FILL; paint.color = Color.argb(55, 0, 0, 0); c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+            paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(3).toFloat(); paint.color = Color.WHITE; c.drawRect(selectionRect, paint)
+            paint.style = Paint.Style.FILL; paint.color = Color.rgb(16, 185, 129); c.drawCircle(selectionRect.right + dp(42), selectionRect.top - dp(12), dp(30).toFloat(), paint)
+            c.drawText("✓", selectionRect.right + dp(30).toFloat(), selectionRect.top - dp(1).toFloat(), check)
+            paint.color = Color.WHITE
+            listOf(Point(selectionRect.left, selectionRect.top), Point(selectionRect.right, selectionRect.top), Point(selectionRect.left, selectionRect.bottom), Point(selectionRect.right, selectionRect.bottom)).forEach { c.drawCircle(it.x.toFloat(), it.y.toFloat(), dp(14).toFloat(), paint) }
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            val x = e.x; val y = e.y
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = x; downY = y; startRect = Rect(selectionRect); if (kotlin.math.hypot((x - (selectionRect.right + dp(42))).toDouble(), (y - (selectionRect.top - dp(12))).toDouble()) < dp(45)) { capture(); return true }; touchMode = corner(x, y); return true }
+                MotionEvent.ACTION_MOVE -> { val dx = x - downX; val dy = y - downY; if (touchMode == 0) selectionRect = Rect((startRect.left + dx).roundToInt(), (startRect.top + dy).roundToInt(), (startRect.right + dx).roundToInt(), (startRect.bottom + dy).roundToInt()) else resize(touchMode, x, y); invalidate(); return true }
+                MotionEvent.ACTION_UP -> return true
+            }
+            return true
+        }
+
+        private fun corner(x: Float, y: Float): Int { if (kotlin.math.hypot((x - selectionRect.left).toDouble(), (y - selectionRect.top).toDouble()) < dp(40)) return 1; if (kotlin.math.hypot((x - selectionRect.right).toDouble(), (y - selectionRect.top).toDouble()) < dp(40)) return 2; if (kotlin.math.hypot((x - selectionRect.left).toDouble(), (y - selectionRect.bottom).toDouble()) < dp(40)) return 3; if (kotlin.math.hypot((x - selectionRect.right).toDouble(), (y - selectionRect.bottom).toDouble()) < dp(40)) return 4; return 0 }
+        private fun resize(corner: Int, x: Float, y: Float) { if (corner == 1) { selectionRect.left = x.roundToInt(); selectionRect.top = y.roundToInt() }; if (corner == 2) { selectionRect.right = x.roundToInt(); selectionRect.top = y.roundToInt() }; if (corner == 3) { selectionRect.left = x.roundToInt(); selectionRect.bottom = y.roundToInt() }; if (corner == 4) { selectionRect.right = x.roundToInt(); selectionRect.bottom = y.roundToInt() }; selectionRect.sort() }
     }
 }
