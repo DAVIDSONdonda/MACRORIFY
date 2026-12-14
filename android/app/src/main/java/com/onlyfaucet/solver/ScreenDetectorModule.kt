@@ -35,6 +35,16 @@ class ScreenDetectorModule(private val reactContext: ReactApplicationContext) : 
     override fun getName(): String = NAME
 
     @ReactMethod
+    fun addListener(eventName: String) {
+        // Requis par NativeEventEmitter. Les événements sont émis par emit().
+    }
+
+    @ReactMethod
+    fun removeListeners(count: Int) {
+        // Requis par NativeEventEmitter.
+    }
+
+    @ReactMethod
     fun getTemplates(promise: Promise) {
         try { promise.resolve(readTemplates()) }
         catch (error: Exception) { promise.reject("TEMPLATES_READ_ERROR", error.message, error) }
