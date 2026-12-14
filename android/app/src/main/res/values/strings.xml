@@ -1,3 +1,4 @@
 <resources>
   <string name="app_name">ONLY-FAUCET Solver</string>
+  <string name="accessibility_service_description">Permet à Image Detector d’effectuer un clic sur une image détectée.</string>
 </resources>
