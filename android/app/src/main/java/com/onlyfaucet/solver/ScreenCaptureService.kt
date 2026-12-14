@@ -236,7 +236,7 @@ class ScreenCaptureService : Service() {
         override fun onDraw(c: Canvas) {
             paint.style = Paint.Style.FILL; paint.color = Color.argb(55, 0, 0, 0); c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
             paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(3).toFloat(); paint.color = Color.WHITE; c.drawRect(selectionRect, paint)
-            paint.style = Paint.Style.FILL; paint.color = Color.rgb(16, 185, 129); c.drawCircle(selectionRect.right + dp(42), selectionRect.top - dp(12), dp(30).toFloat(), paint)
+            paint.style = Paint.Style.FILL; paint.color = Color.rgb(16, 185, 129); c.drawCircle((selectionRect.right + dp(42)).toFloat(), (selectionRect.top - dp(12)).toFloat(), dp(30).toFloat(), paint)
             c.drawText("✓", selectionRect.right + dp(30).toFloat(), selectionRect.top - dp(1).toFloat(), check)
             paint.color = Color.WHITE
             listOf(Point(selectionRect.left, selectionRect.top), Point(selectionRect.right, selectionRect.top), Point(selectionRect.left, selectionRect.bottom), Point(selectionRect.right, selectionRect.bottom)).forEach { c.drawCircle(it.x.toFloat(), it.y.toFloat(), dp(14).toFloat(), paint) }
