@@ -2,6 +2,7 @@ package com.onlyfaucet.solver
 
 import android.app.*
 import android.content.*
+import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.media.Image
 import android.media.ImageReader
@@ -46,30 +47,54 @@ class ScreenCaptureService : Service() {
     override fun onCreate() { super.onCreate(); wm = getSystemService(WINDOW_SERVICE) as WindowManager; channel() }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android exige qu’un service démarré en foreground appelle startForeground
+        // rapidement, avant toute opération de capture ou d’affichage overlay.
+        startForegroundCompat("Capture d’écran active")
         when (intent?.action) {
             ScreenDetectorModule.ACTION_CAPTURE_TEMPLATE, ScreenDetectorModule.ACTION_CAPTURE_REGION -> {
-                prepareProjection(intent); showOverlay(intent.action == ScreenDetectorModule.ACTION_CAPTURE_TEMPLATE, intent.getStringExtra("templateName") ?: "Image")
+                if (prepareProjection(intent)) {
+                    showOverlay(intent.action == ScreenDetectorModule.ACTION_CAPTURE_TEMPLATE, intent.getStringExtra("templateName") ?: "Image")
+                }
             }
             ScreenDetectorModule.ACTION_START_DETECTION -> {
                 templateId = intent.getStringExtra("templateId"); threshold = intent.getDoubleExtra("threshold", .8); delayMs = intent.getIntExtra("delayMs", 1000); clickOnMatch = intent.getBooleanExtra("clickOnMatch", true)
-                prepareProjection(intent); startLoop()
+                if (prepareProjection(intent)) startLoop()
             }
             ScreenDetectorModule.ACTION_STOP_DETECTION -> stopDetection()
         }
         return START_NOT_STICKY
     }
 
-    private fun prepareProjection(intent: Intent) {
+    private fun prepareProjection(intent: Intent): Boolean {
         val data = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra("projectionData", Intent::class.java) else @Suppress("DEPRECATION") intent.getParcelableExtra("projectionData")
         val code = intent.getIntExtra("projectionCode", -1)
-        if (projection == null && data != null && code > 0) {
+        if (projection == null && data != null && code == Activity.RESULT_OK) {
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projection = manager.getMediaProjection(code, data)
+            if (projection == null) {
+                broadcastError("Autorisation de capture d’écran invalide")
+                stopSelf()
+                return false
+            }
             val metrics = resources.displayMetrics; width = metrics.widthPixels; height = metrics.heightPixels
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             virtualDisplay = projection?.createVirtualDisplay("ImageDetector", width, height, metrics.densityDpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
         }
-        if (projection != null) startForeground(NOTIFICATION, notification("Capture d’écran active"))
+        if (projection == null) {
+            broadcastError("Capture d’écran indisponible")
+            stopSelf()
+            return false
+        }
+        return true
+    }
+
+    private fun startForegroundCompat(text: String) {
+        val notification = notification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIFICATION, notification)
+        }
     }
 
     private fun showOverlay(template: Boolean, name: String) {
