@@ -114,7 +114,14 @@ class ScreenCaptureService : Service() {
     }
 
     private fun captureSelection(template: Boolean, name: String) {
-        val rect = overlay?.selectionRect ?: return
+        val currentOverlay = overlay ?: return
+        // selectionRect est local à la vue. MediaProjection, elle, fournit
+        // l’écran complet : il faut donc ajouter la position réelle de la
+        // fenêtre (notamment la hauteur éventuelle de la barre d’état).
+        val rect = Rect(currentOverlay.selectionRect)
+        val location = IntArray(2)
+        currentOverlay.getLocationOnScreen(location)
+        rect.offset(location[0], location[1])
         removeOverlay()
         if (!template) {
             saveRegion(rect)
