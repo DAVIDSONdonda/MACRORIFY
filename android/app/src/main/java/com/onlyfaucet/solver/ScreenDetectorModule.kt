@@ -110,6 +110,18 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
     fun getTemplates(promise: Promise) { try { promise.resolve(readTemplates()) } catch (e: Exception) { promise.reject("TEMPLATES_READ_ERROR", e.message, e) } }
 
     @ReactMethod
+    fun getMacros(promise: Promise) {
+        try { promise.resolve(preferences.getString("macros", "[]") ?: "[]") }
+        catch (e: Exception) { promise.reject("MACROS_READ_ERROR", e.message, e) }
+    }
+
+    @ReactMethod
+    fun saveMacros(json: String, promise: Promise) {
+        try { JSONArray(json); preferences.edit().putString("macros", json).apply(); promise.resolve(null) }
+        catch (e: Exception) { promise.reject("MACROS_SAVE_ERROR", e.message, e) }
+    }
+
+    @ReactMethod
     fun startTemplateCapture(options: ReadableMap, promise: Promise) {
         if (!checkOverlay(promise)) return
         pendingTemplateName = if (options.hasKey("name")) options.getString("name") ?: "Image" else "Image"
