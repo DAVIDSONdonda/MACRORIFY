@@ -10,6 +10,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.*
+import android.util.DisplayMetrics
 import android.view.*
 import android.widget.*
 import androidx.core.app.NotificationCompat
@@ -76,7 +77,10 @@ class ScreenCaptureService : Service() {
                 stopSelf()
                 return false
             }
-            val metrics = resources.displayMetrics; width = metrics.widthPixels; height = metrics.heightPixels
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+            width = metrics.widthPixels
+            height = metrics.heightPixels
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             virtualDisplay = projection?.createVirtualDisplay("ImageDetector", width, height, metrics.densityDpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
         }
@@ -105,7 +109,7 @@ class ScreenCaptureService : Service() {
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         // Même géométrie que AUTO : la vue couvre l’écran sans FLAG_LAYOUT_IN_SCREEN,
         // afin que ses coordonnées correspondent directement à MediaProjection.
-        overlayParams = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
+        overlayParams = WindowManager.LayoutParams(width, height, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
         wm.addView(overlay, overlayParams)
     }
 
@@ -125,8 +129,12 @@ class ScreenCaptureService : Service() {
         try {
             virtualDisplay?.release()
             reader?.close()
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+            width = metrics.widthPixels
+            height = metrics.heightPixels
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            virtualDisplay = projection?.createVirtualDisplay("VisualCapture", width, height, resources.displayMetrics.densityDpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
+            virtualDisplay = projection?.createVirtualDisplay("VisualCapture", width, height, metrics.densityDpi, android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler)
             handler.postDelayed({ readCaptureImage(rect, name, attempt) }, 350)
         } catch (e: Exception) {
             broadcastError(e.message ?: "Capture impossible")
