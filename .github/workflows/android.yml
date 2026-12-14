@@ -37,8 +37,13 @@ jobs:
       - name: Installer les dépendances JavaScript
         run: npm ci
 
-      - name: Générer le projet Android Expo
-        run: npx expo prebuild --platform android --non-interactive
+      - name: Générer Android seulement si absent
+        run: |
+          if [ ! -f android/gradlew ]; then
+            CI=1 npx expo prebuild --platform android
+          else
+            echo "Projet Android natif déjà présent, conservation de ScreenDetector"
+          fi
 
       - name: Autoriser Gradle
         run: chmod +x android/gradlew
