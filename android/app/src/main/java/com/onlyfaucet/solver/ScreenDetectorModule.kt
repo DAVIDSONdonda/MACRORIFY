@@ -85,7 +85,7 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
         if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("DEPRECATION") context.registerReceiver(receiver, filter)
         context.addActivityEventListener(object : com.facebook.react.bridge.ActivityEventListener {
-            override fun onActivityResult(activity: Activity?, requestCode: Int, resultCode: Int, data: Intent?) {
+            override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
                 if (requestCode != REQUEST_MEDIA_PROJECTION) return
                 if (resultCode != Activity.RESULT_OK || data == null) {
                     emitError("Autorisation de capture d’écran refusée")
@@ -97,7 +97,7 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
                 startCaptureService(action, pendingTemplateName, resultCode, data)
                 pendingAction = null
             }
-            override fun onNewIntent(intent: Intent?) = Unit
+            override fun onNewIntent(intent: Intent) = Unit
         })
     }
 
@@ -162,7 +162,7 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
         if (lastProjectionCode != null && lastProjectionData != null) {
             startCaptureService(pendingAction!!, pendingTemplateName, lastProjectionCode!!, lastProjectionData!!); pendingAction = null; promise.resolve(null); return
         }
-        val activity = currentActivity
+        val activity = context.currentActivity
         if (activity == null) { promise.reject("NO_ACTIVITY", "Aucune activité Android active."); return }
         val manager = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
         activity.startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_MEDIA_PROJECTION)
