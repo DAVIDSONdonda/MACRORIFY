@@ -103,7 +103,9 @@ class ScreenCaptureService : Service() {
             captureSelection(template, name)
         })
         val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        overlayParams = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
+        // Même géométrie que AUTO : la vue couvre l’écran sans FLAG_LAYOUT_IN_SCREEN,
+        // afin que ses coordonnées correspondent directement à MediaProjection.
+        overlayParams = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
         wm.addView(overlay, overlayParams)
     }
 
@@ -229,9 +231,17 @@ class ScreenCaptureService : Service() {
             (this@ScreenCaptureService.width * 0.8f).roundToInt(),
             (this@ScreenCaptureService.height * 0.65f).roundToInt()
         )
-        private var downX = 0f; private var downY = 0f; private var startRect = Rect(); private var touchMode = 0
+        private var downX = 0f; private var downY = 0f; private var startRect = Rect(); private var touchMode = 0; private var sized = false
 
         init { setLayerType(View.LAYER_TYPE_SOFTWARE, null); check.color = Color.WHITE; check.textSize = dp(34).toFloat() }
+
+        override fun onSizeChanged(w: Int, h: Int, oldW: Int, oldH: Int) {
+            super.onSizeChanged(w, h, oldW, oldH)
+            if (!sized && w > 0 && h > 0) {
+                selectionRect = Rect((w * 0.2f).roundToInt(), (h * 0.25f).roundToInt(), (w * 0.8f).roundToInt(), (h * 0.65f).roundToInt())
+                sized = true
+            }
+        }
 
         override fun onDraw(c: Canvas) {
             paint.style = Paint.Style.FILL; paint.color = Color.argb(55, 0, 0, 0); c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
