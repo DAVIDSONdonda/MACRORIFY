@@ -22,6 +22,9 @@ import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.Point
 import org.opencv.imgproc.Imgproc
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -38,6 +41,9 @@ class ScreenCaptureService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var detecting = false
     private var templateId: String? = null
+    private var targetText: String = ""
+    private var ocrBusy = false
+    private val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
     private var threshold = .8
     private var delayMs = 1000
     private var clickOnMatch = true
@@ -58,7 +64,9 @@ class ScreenCaptureService : Service() {
                 }
             }
             ScreenDetectorModule.ACTION_START_DETECTION -> {
-                templateId = intent.getStringExtra("templateId"); threshold = intent.getDoubleExtra("threshold", .8); delayMs = intent.getIntExtra("delayMs", 1000); clickOnMatch = intent.getBooleanExtra("clickOnMatch", true)
+                templateId = intent.getStringExtra("templateId")?.takeIf { it.isNotBlank() }
+                targetText = intent.getStringExtra("targetText")?.trim().orEmpty()
+                threshold = intent.getDoubleExtra("threshold", .8); delayMs = intent.getIntExtra("delayMs", 1000); clickOnMatch = intent.getBooleanExtra("clickOnMatch", true)
                 if (prepareProjection(intent)) startLoop()
             }
             ScreenDetectorModule.ACTION_STOP_DETECTION -> stopDetection()
@@ -213,16 +221,76 @@ class ScreenCaptureService : Service() {
     private val detectRunnable = object : Runnable { override fun run() { if (!detecting) return; detectOnce(); handler.postDelayed(this, delayMs.toLong().coerceAtLeast(100)) } }
 
     private fun detectOnce() {
+        if (targetText.isNotBlank()) {
+            detectTextOnce()
+            return
+        }
         val id = templateId ?: return; val item = findTemplate(id) ?: return; val file = File(Uri.parse(item.optString("uri")).path ?: return); val template = BitmapFactory.decodeFile(file.path) ?: return; val screen = latestBitmap() ?: return
         val region = Rect(getSharedPreferences("screen_detector", 0).getInt("regionLeft", 0), getSharedPreferences("screen_detector", 0).getInt("regionTop", 0), getSharedPreferences("screen_detector", 0).getInt("regionRight", screen.width), getSharedPreferences("screen_detector", 0).getInt("regionBottom", screen.height)); val scene = crop(screen, region) ?: return
         val a = Mat(); val b = Mat(); val result = Mat(); Utils.bitmapToMat(template, a); Utils.bitmapToMat(scene, b); Imgproc.cvtColor(a, a, Imgproc.COLOR_RGBA2GRAY); Imgproc.cvtColor(b, b, Imgproc.COLOR_RGBA2GRAY)
         if (b.width() < a.width() || b.height() < a.height()) { a.release(); b.release(); return }
         Imgproc.matchTemplate(b, a, result, Imgproc.TM_CCOEFF_NORMED); val mm = Core.minMaxLoc(result); val found = mm.maxVal >= threshold; val x = if (found) region.left + mm.maxLoc.x.roundToInt() + template.width / 2 else -1; val y = if (found) region.top + mm.maxLoc.y.roundToInt() + template.height / 2 else -1
-        broadcastResult(found, mm.maxVal, x, y); if (found && clickOnMatch && System.currentTimeMillis() - lastClick >= delayMs) { lastClick = System.currentTimeMillis(); ScreenAccessibilityService.tap(x, y) }; a.release(); b.release(); result.release()
+        broadcastResult(found, mm.maxVal, x, y, null); if (found && clickOnMatch && System.currentTimeMillis() - lastClick >= delayMs) { lastClick = System.currentTimeMillis(); ScreenAccessibilityService.tap(x, y) }; a.release(); b.release(); result.release()
     }
 
+    private fun detectTextOnce() {
+        if (ocrBusy) return
+        val screen = latestBitmap() ?: return
+        val prefs = getSharedPreferences("screen_detector", 0)
+        val region = Rect(
+            prefs.getInt("regionLeft", 0),
+            prefs.getInt("regionTop", 0),
+            prefs.getInt("regionRight", screen.width),
+            prefs.getInt("regionBottom", screen.height)
+        )
+        val scene = crop(screen, region)
+        if (scene == null) { screen.recycle(); return }
+        ocrBusy = true
+        val requested = normalizeText(targetText)
+        textRecognizer.process(InputImage.fromBitmap(scene, 0))
+            .addOnSuccessListener { result ->
+                var matchedText: String? = null
+                var matchedBox: Rect? = null
+                for (block in result.textBlocks) {
+                    for (line in block.lines) {
+                        if (normalizeText(line.text).contains(requested)) {
+                            matchedText = line.text
+                            matchedBox = line.boundingBox
+                            break
+                        }
+                        for (element in line.elements) {
+                            if (normalizeText(element.text).contains(requested)) {
+                                matchedText = element.text
+                                matchedBox = element.boundingBox
+                                break
+                            }
+                        }
+                        if (matchedText != null) break
+                    }
+                    if (matchedText != null) break
+                }
+                val found = matchedText != null && matchedBox != null
+                val box = matchedBox
+                val x = if (found) region.left + (box!!.left + box.right) / 2 else -1
+                val y = if (found) region.top + (box!!.top + box.bottom) / 2 else -1
+                broadcastResult(found, if (found) 1.0 else 0.0, x, y, matchedText ?: targetText)
+                if (found && clickOnMatch && System.currentTimeMillis() - lastClick >= delayMs) {
+                    lastClick = System.currentTimeMillis()
+                    ScreenAccessibilityService.tap(x, y)
+                }
+            }
+            .addOnFailureListener { broadcastError("OCR impossible : ${it.message ?: "erreur de reconnaissance"}") }
+            .addOnCompleteListener {
+                ocrBusy = false
+                scene.recycle()
+                screen.recycle()
+            }
+    }
+
+    private fun normalizeText(value: String): String = value.trim().replace(Regex("\\s+"), " ").lowercase()
+
     private fun findTemplate(id: String): JSONObject? { val array = JSONArray(getSharedPreferences("screen_detector", 0).getString("templates", "[]") ?: "[]"); for (i in 0 until array.length()) if (array.getJSONObject(i).optString("id") == id) return array.getJSONObject(i); return null }
-    private fun broadcastResult(found: Boolean, score: Double, x: Int, y: Int) { sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_RESULT).setPackage(packageName).apply { putExtra("found", found); putExtra("score", score); putExtra("x", x); putExtra("y", y) }) }
+    private fun broadcastResult(found: Boolean, score: Double, x: Int, y: Int, text: String?) { sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_RESULT).setPackage(packageName).apply { putExtra("found", found); putExtra("score", score); putExtra("x", x); putExtra("y", y); if (text != null) putExtra("text", text) }) }
     private fun broadcastError(message: String) { sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_ERROR).setPackage(packageName).putExtra("message", message)) }
     private fun stopDetection() { detecting = false; handler.removeCallbacks(detectRunnable); sendBroadcast(Intent(ScreenDetectorModule.BROADCAST_DETECTION_STOPPED).setPackage(packageName)); stopCapture(); stopSelf() }
     private fun stopCapture() { virtualDisplay?.release(); reader?.close(); projection?.stop(); virtualDisplay = null; reader = null; projection = null }
@@ -231,7 +299,7 @@ class ScreenCaptureService : Service() {
         overlay = null
         overlayParams = null
     }
-    override fun onDestroy() { detecting = false; handler.removeCallbacksAndMessages(null); removeOverlay(); stopCapture(); super.onDestroy() }
+    override fun onDestroy() { detecting = false; handler.removeCallbacksAndMessages(null); removeOverlay(); stopCapture(); textRecognizer.close(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun channel() { if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "Détection d’écran", NotificationManager.IMPORTANCE_LOW)) }

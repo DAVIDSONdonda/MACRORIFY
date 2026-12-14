@@ -67,6 +67,7 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
                     putDouble("score", intent.getDoubleExtra("score", 0.0))
                     putInt("x", intent.getIntExtra("x", -1))
                     putInt("y", intent.getIntExtra("y", -1))
+                    putString("text", intent.getStringExtra("text"))
                 })
                 BROADCAST_DETECTION_STARTED -> emit(EVENT_DETECTION_STARTED, null)
                 BROADCAST_DETECTION_STOPPED -> emit(EVENT_DETECTION_STOPPED, null)
@@ -127,10 +128,12 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
     @ReactMethod
     fun startDetection(options: ReadableMap, promise: Promise) {
         val templateId = if (options.hasKey("templateId")) options.getString("templateId") else null
-        if (templateId.isNullOrBlank()) { promise.reject("TEMPLATE_REQUIRED", "Sélectionnez une image modèle."); return }
+        val targetText = if (options.hasKey("targetText")) options.getString("targetText")?.trim().orEmpty() else ""
+        if (templateId.isNullOrBlank() && targetText.isBlank()) { promise.reject("DETECTION_TARGET_REQUIRED", "Sélectionnez une image ou saisissez un texte."); return }
         val intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ACTION_START_DETECTION
-            putExtra("templateId", templateId)
+            putExtra("templateId", templateId ?: "")
+            putExtra("targetText", targetText)
             putExtra("threshold", if (options.hasKey("threshold")) options.getDouble("threshold") else 0.8)
             putExtra("delayMs", if (options.hasKey("delayMs")) options.getInt("delayMs") else 1000)
             putExtra("clickOnMatch", if (options.hasKey("clickOnMatch")) options.getBoolean("clickOnMatch") else true)

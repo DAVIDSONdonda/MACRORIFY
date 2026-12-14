@@ -37,6 +37,7 @@ export default function App() {
   const [templates, setTemplates] = useState([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState(null);
   const [templateName, setTemplateName] = useState('');
+  const [targetText, setTargetText] = useState('');
   const [threshold, setThreshold] = useState('80');
   const [delay, setDelay] = useState(String(DEFAULT_DELAY_MS));
   const [isDetecting, setIsDetecting] = useState(false);
@@ -151,8 +152,9 @@ export default function App() {
   };
 
   const startDetection = async () => {
-    if (!selectedTemplate) {
-      Alert.alert('Aucune image', 'Sélectionnez d’abord une image à détecter.');
+    const requestedText = targetText.trim();
+    if (!selectedTemplate && !requestedText) {
+      Alert.alert('Détection non configurée', 'Sélectionnez une image ou saisissez le texte à détecter.');
       return;
     }
 
@@ -174,7 +176,8 @@ export default function App() {
     try {
       setLastDetection(null);
       await ScreenDetector.startDetection({
-        templateId: selectedTemplate.id,
+        templateId: selectedTemplate?.id || '',
+        targetText: requestedText,
         threshold: parsedThreshold,
         delayMs: parsedDelay,
         clickOnMatch: true,
@@ -336,6 +339,16 @@ export default function App() {
                   />
                 </View>
               </View>
+              <TextInput
+                value={targetText}
+                onChangeText={setTargetText}
+                placeholder="Texte à détecter, par exemple Continuer"
+                placeholderTextColor="#64748b"
+                style={styles.input}
+              />
+              <Text style={styles.helpText}>
+                Si ce champ est rempli, le texte sera recherché dans la zone sélectionnée.
+              </Text>
 
               <TouchableOpacity
                 style={[styles.playButton, isDetecting && styles.stopButton]}
@@ -355,7 +368,9 @@ export default function App() {
                 <View style={styles.resultBox}>
                   <Text style={styles.resultTitle}>Dernière détection</Text>
                   <Text style={styles.resultText}>
-                    {lastDetection.found ? 'Image trouvée' : 'Image non trouvée'}
+                    {lastDetection.found
+                      ? (lastDetection.text ? `Texte trouvé : ${lastDetection.text}` : 'Image trouvée')
+                      : (lastDetection.text ? `Texte non trouvé : ${lastDetection.text}` : 'Image non trouvée')}
                     {typeof lastDetection.score === 'number'
                       ? ` — ${(lastDetection.score * 100).toFixed(1)} %`
                       : ''}
