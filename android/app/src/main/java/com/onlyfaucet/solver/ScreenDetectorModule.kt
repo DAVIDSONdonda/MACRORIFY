@@ -110,6 +110,28 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
     fun getTemplates(promise: Promise) { try { promise.resolve(readTemplates()) } catch (e: Exception) { promise.reject("TEMPLATES_READ_ERROR", e.message, e) } }
 
     @ReactMethod
+    fun renameTemplate(templateId: String, name: String, promise: Promise) {
+        try {
+            val array = JSONArray(preferences.getString("templates", "[]") ?: "[]")
+            for (i in 0 until array.length()) {
+                val item = array.getJSONObject(i)
+                if (item.optString("id") == templateId) item.put("name", name)
+            }
+            preferences.edit().putString("templates", array.toString()).apply()
+            promise.resolve(null)
+        } catch (e: Exception) { promise.reject("TEMPLATE_RENAME_ERROR", e.message, e) }
+    }
+
+    @ReactMethod
+    fun getTexts(promise: Promise) { try { promise.resolve(preferences.getString("texts", "[]") ?: "[]") } catch (e: Exception) { promise.reject("TEXTS_READ_ERROR", e.message, e) } }
+
+    @ReactMethod
+    fun saveTexts(json: String, promise: Promise) {
+        try { JSONArray(json); preferences.edit().putString("texts", json).apply(); promise.resolve(null) }
+        catch (e: Exception) { promise.reject("TEXTS_SAVE_ERROR", e.message, e) }
+    }
+
+    @ReactMethod
     fun startTemplateCapture(options: ReadableMap, promise: Promise) {
         if (!checkOverlay(promise)) return
         pendingTemplateName = if (options.hasKey("name")) options.getString("name") ?: "Image" else "Image"

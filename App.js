@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
-  FlatList,
   Image,
   NativeEventEmitter,
   NativeModules,
   SafeAreaView,
+  ScrollView,
   StatusBar,
   StyleSheet,
   Text,
@@ -14,445 +14,98 @@ import {
   View,
 } from 'react-native';
 
-/**
- * Module Android attendu.
- *
- * Ce module doit être implémenté en Kotlin pour fournir :
- * - l’autorisation MediaProjection ;
- * - la fenêtre flottante au-dessus des autres applications ;
- * - la capture d’une image modèle ;
- * - la capture de la zone de recherche ;
- * - la détection et le clic automatique ;
- * - la sauvegarde locale des modèles.
- */
 const { ScreenDetector } = NativeModules;
-const detectorEvents = ScreenDetector
-  ? new NativeEventEmitter(ScreenDetector)
-  : null;
-
-const DEFAULT_THRESHOLD = 0.8;
-const DEFAULT_DELAY_MS = 1000;
+const events = ScreenDetector ? new NativeEventEmitter(ScreenDetector) : null;
+const makeId = () => `text-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
 export default function App() {
+  const [page, setPage] = useState('home');
   const [templates, setTemplates] = useState([]);
-  const [selectedTemplateId, setSelectedTemplateId] = useState(null);
-  const [templateName, setTemplateName] = useState('');
-  const [targetText, setTargetText] = useState('');
-  const [threshold, setThreshold] = useState('80');
-  const [delay, setDelay] = useState(String(DEFAULT_DELAY_MS));
-  const [isDetecting, setIsDetecting] = useState(false);
-  const [lastDetection, setLastDetection] = useState(null);
-  const [nativeReady, setNativeReady] = useState(Boolean(ScreenDetector));
-
-  const subscriptionsRef = useRef([]);
-
-  const selectedTemplate = useMemo(
-    () => templates.find((item) => item.id === selectedTemplateId) || null,
-    [templates, selectedTemplateId]
-  );
+  const [texts, setTexts] = useState([]);
+  const [newImageName, setNewImageName] = useState('');
+  const [newTextTitle, setNewTextTitle] = useState('');
+  const [newTextValue, setNewTextValue] = useState('');
+  const [error, setError] = useState('');
+  const subscriptions = useRef([]);
 
   useEffect(() => {
     loadTemplates();
-
-    if (!detectorEvents) return undefined;
-
-    subscriptionsRef.current = [
-      detectorEvents.addListener('templateSaved', handleTemplateSaved),
-      detectorEvents.addListener('templatesLoaded', handleTemplatesLoaded),
-      detectorEvents.addListener('detectionResult', handleDetectionResult),
-      detectorEvents.addListener('detectionStarted', () => setIsDetecting(true)),
-      detectorEvents.addListener('detectionStopped', () => setIsDetecting(false)),
-      detectorEvents.addListener('detectorError', handleNativeError),
-    ];
-
-    return () => {
-      subscriptionsRef.current.forEach((subscription) => subscription.remove());
-      subscriptionsRef.current = [];
-    };
+    loadTexts();
+    if (!events) return undefined;
+    subscriptions.current = [events.addListener('templateSaved', ({ template }) => {
+      if (!template) return;
+      setTemplates((current) => [template, ...current.filter((item) => item.id !== template.id)]);
+      setNewImageName('');
+    }), events.addListener('detectorError', ({ message }) => showError(message))];
+    return () => subscriptions.current.forEach((subscription) => subscription.remove());
   }, []);
 
-  const showNativeUnavailable = () => {
-    Alert.alert(
-      'Module Android requis',
-      'La capture au-dessus des autres applications nécessite le module natif Kotlin ScreenDetector. App.js est prêt à communiquer avec ce module, mais il doit encore être ajouté au projet Android.'
-    );
-  };
-
+  const showError = (message) => { setError(message || 'Une erreur Android est survenue.'); Alert.alert('Erreur Android', message || 'Une erreur est survenue.'); };
   const loadTemplates = async () => {
     if (!ScreenDetector?.getTemplates) return;
-
+    try { setTemplates((await ScreenDetector.getTemplates()) || []); } catch (e) { showError(e.message); }
+  };
+  const loadTexts = async () => {
+    if (!ScreenDetector?.getTexts) return;
     try {
-      const savedTemplates = await ScreenDetector.getTemplates();
-      handleTemplatesLoaded({ templates: savedTemplates || [] });
-    } catch (error) {
-      handleNativeError({ message: error.message });
-    }
+      const value = await ScreenDetector.getTexts();
+      const parsed = JSON.parse(value || '[]');
+      setTexts(Array.isArray(parsed) ? parsed : []);
+    } catch (e) { showError(e.message); }
   };
-
-  const handleTemplatesLoaded = ({ templates: savedTemplates = [] }) => {
-    setTemplates(savedTemplates);
-    setSelectedTemplateId((currentId) => {
-      if (currentId && savedTemplates.some((item) => item.id === currentId)) {
-        return currentId;
-      }
-      return savedTemplates[0]?.id || null;
-    });
+  const saveTexts = async (next) => {
+    setTexts(next);
+    try { if (ScreenDetector?.saveTexts) await ScreenDetector.saveTexts(JSON.stringify(next)); } catch (e) { showError(e.message); }
   };
-
-  const handleTemplateSaved = ({ template }) => {
-    if (!template) return;
-    setTemplates((current) => {
-      const withoutOldVersion = current.filter((item) => item.id !== template.id);
-      return [template, ...withoutOldVersion];
-    });
-    setSelectedTemplateId(template.id);
-    setTemplateName('');
+  const captureImage = async () => {
+    if (!ScreenDetector?.startTemplateCapture) { showError('Le module de capture Android est indisponible.'); return; }
+    try { await ScreenDetector.startTemplateCapture({ name: newImageName.trim() || `Image ${templates.length + 1}` }); }
+    catch (e) { showError(e.message); }
   };
-
-  const handleDetectionResult = (result) => {
-    setLastDetection(result);
+  const renameImage = async (item, name) => {
+    const next = templates.map((current) => current.id === item.id ? { ...current, name } : current);
+    setTemplates(next);
+    try { if (ScreenDetector?.renameTemplate) await ScreenDetector.renameTemplate(item.id, name); } catch (e) { showError(e.message); }
   };
-
-  const handleNativeError = ({ message }) => {
-    Alert.alert('Erreur Android', message || 'Une erreur inconnue est survenue.');
+  const addText = () => {
+    const title = newTextTitle.trim();
+    const value = newTextValue.trim();
+    if (!title || !value) { Alert.alert('Texte incomplet', 'Saisissez le titre et le texte à rechercher.'); return; }
+    saveTexts([{ id: makeId(), title, text: value }, ...texts]);
+    setNewTextTitle('');
+    setNewTextValue('');
   };
+  const deleteText = (item) => Alert.alert('Supprimer le texte ?', item.title, [
+    { text: 'Annuler', style: 'cancel' },
+    { text: 'Supprimer', style: 'destructive', onPress: () => saveTexts(texts.filter((current) => current.id !== item.id)) },
+  ]);
+  const deleteImage = (item) => Alert.alert('Supprimer l’image ?', item.name, [
+    { text: 'Annuler', style: 'cancel' },
+    { text: 'Supprimer', style: 'destructive', onPress: async () => {
+      try { if (ScreenDetector?.deleteTemplate) await ScreenDetector.deleteTemplate(item.id); } catch (e) { showError(e.message); }
+      setTemplates((current) => current.filter((currentItem) => currentItem.id !== item.id));
+    } },
+  ]);
 
-  const requireNativeModule = () => {
-    if (!ScreenDetector) {
-      showNativeUnavailable();
-      return false;
-    }
-    return true;
-  };
-
-  const captureTemplate = async () => {
-    if (!requireNativeModule() || !ScreenDetector.startTemplateCapture) return;
-
-    const name = templateName.trim() || `Image ${templates.length + 1}`;
-
-    try {
-      await ScreenDetector.startTemplateCapture({ name });
-    } catch (error) {
-      handleNativeError({ message: error.message });
-    }
-  };
-
-  const captureSearchRegion = async () => {
-    if (!requireNativeModule() || !ScreenDetector.startSearchRegionCapture) return;
-
-    try {
-      await ScreenDetector.startSearchRegionCapture();
-      Alert.alert(
-        'Zone enregistrée',
-        'La zone de recherche a été sauvegardée pour la détection.'
-      );
-    } catch (error) {
-      handleNativeError({ message: error.message });
-    }
-  };
-
-  const startDetection = async () => {
-    const requestedText = targetText.trim();
-    if (!selectedTemplate && !requestedText) {
-      Alert.alert('Détection non configurée', 'Sélectionnez une image ou saisissez le texte à détecter.');
-      return;
-    }
-
-    if (!requireNativeModule() || !ScreenDetector.startDetection) return;
-
-    const parsedThreshold = Number(threshold) / 100;
-    const parsedDelay = Number(delay);
-
-    if (!Number.isFinite(parsedThreshold) || parsedThreshold < 0.5 || parsedThreshold > 1) {
-      Alert.alert('Seuil invalide', 'Utilisez une valeur entre 50 et 100 %.');
-      return;
-    }
-
-    if (!Number.isFinite(parsedDelay) || parsedDelay < 100) {
-      Alert.alert('Délai invalide', 'Le délai doit être supérieur ou égal à 100 ms.');
-      return;
-    }
-
-    try {
-      setLastDetection(null);
-      await ScreenDetector.startDetection({
-        templateId: selectedTemplate?.id || '',
-        targetText: requestedText,
-        threshold: parsedThreshold,
-        delayMs: parsedDelay,
-        clickOnMatch: true,
-      });
-      setIsDetecting(true);
-    } catch (error) {
-      handleNativeError({ message: error.message });
-    }
-  };
-
-  const stopDetection = async () => {
-    if (!ScreenDetector?.stopDetection) {
-      setIsDetecting(false);
-      return;
-    }
-
-    try {
-      await ScreenDetector.stopDetection();
-      setIsDetecting(false);
-    } catch (error) {
-      handleNativeError({ message: error.message });
-    }
-  };
-
-  const openAccessibilitySettings = async () => {
-    if (!ScreenDetector?.openAccessibilitySettings) {
-      showNativeUnavailable();
-      return;
-    }
-    try {
-      await ScreenDetector.openAccessibilitySettings();
-    } catch (error) {
-      handleNativeError({ message: error.message });
-    }
-  };
-
-  const deleteTemplate = (template) => {
-    Alert.alert(
-      'Supprimer cette image ?',
-      `L’image « ${template.name} » sera supprimée de l’application.`,
-      [
-        { text: 'Annuler', style: 'cancel' },
-        {
-          text: 'Supprimer',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              if (ScreenDetector?.deleteTemplate) {
-                await ScreenDetector.deleteTemplate(template.id);
-              }
-              const remaining = templates.filter((item) => item.id !== template.id);
-              setTemplates(remaining);
-              if (selectedTemplateId === template.id) {
-                setSelectedTemplateId(remaining[0]?.id || null);
-              }
-            } catch (error) {
-              handleNativeError({ message: error.message });
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  const renderTemplate = ({ item }) => {
-    const selected = item.id === selectedTemplateId;
-
-    return (
-      <TouchableOpacity
-        style={[styles.templateCard, selected && styles.templateCardSelected]}
-        onPress={() => setSelectedTemplateId(item.id)}
-      >
-        {item.previewUri || item.uri ? (
-          <Image source={{ uri: item.previewUri || item.uri }} style={styles.preview} />
-        ) : (
-          <View style={[styles.preview, styles.previewEmpty]}>
-            <Text style={styles.previewEmptyText}>Aperçu</Text>
-          </View>
-        )}
-
-        <View style={styles.templateInfo}>
-          <Text style={styles.templateName} numberOfLines={1}>{item.name}</Text>
-          <Text style={styles.templateMeta}>
-            {item.width && item.height ? `${item.width} × ${item.height}` : 'Image enregistrée'}
-          </Text>
-          <Text style={[styles.selectedLabel, selected && styles.selectedLabelActive]}>
-            {selected ? 'Sélectionnée' : 'Toucher pour sélectionner'}
-          </Text>
-        </View>
-
-        <TouchableOpacity style={styles.deleteButton} onPress={() => deleteTemplate(item)}>
-          <Text style={styles.deleteButtonText}>Suppr.</Text>
-        </TouchableOpacity>
-      </TouchableOpacity>
-    );
-  };
-
-  return (
-    <SafeAreaView style={styles.safeArea}>
-      <StatusBar barStyle="light-content" backgroundColor="#0b1220" />
-      <FlatList
-        data={templates}
-        keyExtractor={(item) => String(item.id)}
-        renderItem={renderTemplate}
-        contentContainerStyle={styles.content}
-        ListHeaderComponent={(
-          <>
-            <View style={styles.header}>
-              <View>
-                <Text style={styles.title}>Image Detector</Text>
-                <Text style={styles.subtitle}>Détection Android en temps réel</Text>
-              </View>
-              <View style={[styles.statusDot, nativeReady ? styles.statusReady : styles.statusMissing]} />
-            </View>
-
-            <View style={styles.panel}>
-              <Text style={styles.sectionTitle}>1. Enregistrer une image modèle</Text>
-              <TextInput
-                value={templateName}
-                onChangeText={setTemplateName}
-                placeholder="Nom de l’image, par exemple Bouton rouge"
-                placeholderTextColor="#64748b"
-                style={styles.input}
-              />
-              <TouchableOpacity style={styles.primaryButton} onPress={captureTemplate}>
-                <Text style={styles.buttonText}>Extraire avec la boîte flottante</Text>
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.panel}>
-              <Text style={styles.sectionTitle}>2. Définir la zone de recherche</Text>
-              <Text style={styles.helpText}>
-                Une boîte redimensionnable apparaîtra au-dessus des applications.
-              </Text>
-              <TouchableOpacity style={styles.secondaryButton} onPress={captureSearchRegion}>
-                <Text style={styles.buttonText}>Choisir la zone de recherche</Text>
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.panel}>
-              <Text style={styles.sectionTitle}>3. Détection</Text>
-              <View style={styles.settingsRow}>
-                <View style={styles.settingItem}>
-                  <Text style={styles.settingLabel}>Seuil (%)</Text>
-                  <TextInput
-                    value={threshold}
-                    onChangeText={setThreshold}
-                    keyboardType="numeric"
-                    style={styles.smallInput}
-                  />
-                </View>
-                <View style={styles.settingItem}>
-                  <Text style={styles.settingLabel}>Délai (ms)</Text>
-                  <TextInput
-                    value={delay}
-                    onChangeText={setDelay}
-                    keyboardType="numeric"
-                    style={styles.smallInput}
-                  />
-                </View>
-              </View>
-              <TextInput
-                value={targetText}
-                onChangeText={setTargetText}
-                placeholder="Texte à détecter, par exemple Continuer"
-                placeholderTextColor="#64748b"
-                style={styles.input}
-              />
-              <Text style={styles.helpText}>
-                Si ce champ est rempli, le texte sera recherché dans la zone sélectionnée.
-              </Text>
-
-              <TouchableOpacity
-                style={[styles.playButton, isDetecting && styles.stopButton]}
-                onPress={isDetecting ? stopDetection : startDetection}
-              >
-                <Text style={styles.playIcon}>{isDetecting ? '■' : '▶'}</Text>
-                <Text style={styles.buttonText}>
-                  {isDetecting ? 'Arrêter la détection' : 'Lancer la détection'}
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity style={styles.secondaryButton} onPress={openAccessibilitySettings}>
-                <Text style={styles.buttonText}>Activer les clics Android</Text>
-              </TouchableOpacity>
-
-              {lastDetection && (
-                <View style={styles.resultBox}>
-                  <Text style={styles.resultTitle}>Dernière détection</Text>
-                  <Text style={styles.resultText}>
-                    {lastDetection.found
-                      ? (lastDetection.text ? `Texte trouvé : ${lastDetection.text}` : 'Image trouvée')
-                      : (lastDetection.text ? `Texte non trouvé : ${lastDetection.text}` : 'Image non trouvée')}
-                    {typeof lastDetection.score === 'number'
-                      ? ` — ${(lastDetection.score * 100).toFixed(1)} %`
-                      : ''}
-                  </Text>
-                  {lastDetection.x != null && lastDetection.y != null && (
-                    <Text style={styles.resultText}>
-                      Position : X {Math.round(lastDetection.x)}, Y {Math.round(lastDetection.y)}
-                    </Text>
-                  )}
-                </View>
-              )}
-            </View>
-
-            <Text style={styles.listTitle}>Images enregistrées ({templates.length})</Text>
-            {templates.length === 0 && (
-              <View style={styles.emptyBox}>
-                <Text style={styles.emptyText}>Aucune image enregistrée.</Text>
-                <Text style={styles.emptyHelp}>Utilisez « Extraire avec la boîte flottante » pour commencer.</Text>
-              </View>
-            )}
-          </>
-        )}
-        ListFooterComponent={<View style={styles.footer} />}
-      />
-
-      {isDetecting && (
-        <View style={styles.inAppFloatingBar}>
-          <Text style={styles.floatingText}>Détection active</Text>
-          <TouchableOpacity style={styles.floatingStop} onPress={stopDetection}>
-            <Text style={styles.floatingStopText}>■ Arrêter</Text>
-          </TouchableOpacity>
-        </View>
-      )}
-    </SafeAreaView>
+  const Header = ({ title, subtitle }) => (
+    <View style={styles.header}><TouchableOpacity onPress={() => setPage('home')}><Text style={styles.back}>‹</Text></TouchableOpacity><View style={styles.headerText}><Text style={styles.title}>{title}</Text><Text style={styles.subtitle}>{subtitle}</Text></View></View>
   );
+
+  const renderHome = () => (
+    <View style={styles.home}><Text style={styles.brand}>MACRORIFY</Text><Text style={styles.homeSubtitle}>Choisissez une liste</Text><TouchableOpacity style={styles.homeButton} onPress={() => setPage('images')}><Text style={styles.homeButtonText}>LISTE DES IMAGES</Text></TouchableOpacity><TouchableOpacity style={[styles.homeButton, styles.textButton]} onPress={() => setPage('texts')}><Text style={styles.homeButtonText}>LISTE DES TEXTES</Text></TouchableOpacity></View>
+  );
+
+  const renderImages = () => (
+    <ScrollView contentContainerStyle={styles.content}><Header title="LISTE DES IMAGES" subtitle="Images modèles enregistrées" /><View style={styles.addPanel}><TextInput value={newImageName} onChangeText={setNewImageName} style={styles.input} placeholder="Nom de la nouvelle image" placeholderTextColor="#64748b" /><TouchableOpacity style={styles.addButton} onPress={captureImage}><Text style={styles.buttonText}>＋ Capturer une image</Text></TouchableOpacity></View>{templates.length === 0 && <Text style={styles.empty}>Aucune image enregistrée.</Text>}{templates.map((item) => <View key={item.id} style={styles.imageRow}>{item.previewUri || item.uri ? <Image source={{ uri: item.previewUri || item.uri }} style={styles.preview} /> : <View style={[styles.preview, styles.previewEmpty]}><Text style={styles.previewEmptyText}>Aperçu</Text></View>}<TextInput value={item.name || ''} onChangeText={(name) => renameImage(item, name)} style={styles.nameInput} placeholder="Nom de l’image" placeholderTextColor="#64748b" /><TouchableOpacity onPress={() => deleteImage(item)}><Text style={styles.delete}>×</Text></TouchableOpacity></View>)}</ScrollView>
+  );
+
+  const renderTexts = () => (
+    <ScrollView contentContainerStyle={styles.content}><Header title="LISTE DES TEXTES" subtitle="Textes personnalisés enregistrés" /><View style={styles.addPanel}><TextInput value={newTextTitle} onChangeText={setNewTextTitle} style={styles.input} placeholder="Titre du texte" placeholderTextColor="#64748b" /><TextInput value={newTextValue} onChangeText={setNewTextValue} style={styles.input} placeholder="Texte à rechercher" placeholderTextColor="#64748b" /><TouchableOpacity style={styles.addButton} onPress={addText}><Text style={styles.buttonText}>＋ Ajouter un texte</Text></TouchableOpacity></View>{texts.length === 0 && <Text style={styles.empty}>Aucun texte enregistré.</Text>}{texts.map((item) => <View key={item.id} style={styles.textRow}><View style={styles.textIcon}><Text style={styles.textIconLabel}>T</Text></View><Text style={styles.textTitle}>{item.title} = {item.text}</Text><TouchableOpacity onPress={() => deleteText(item)}><Text style={styles.delete}>×</Text></TouchableOpacity></View>)}</ScrollView>
+  );
+
+  return <SafeAreaView style={styles.safeArea}><StatusBar barStyle="light-content" backgroundColor="#0b1220" />{page === 'home' ? renderHome() : page === 'images' ? renderImages() : renderTexts()}{error ? <Text style={styles.error}>{error}</Text> : null}</SafeAreaView>;
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#0b1220' },
-  content: { padding: 16, paddingBottom: 40 },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 },
-  title: { color: '#f8fafc', fontSize: 24, fontWeight: '800' },
-  subtitle: { color: '#94a3b8', fontSize: 13, marginTop: 4 },
-  statusDot: { width: 13, height: 13, borderRadius: 7 },
-  statusReady: { backgroundColor: '#22c55e' },
-  statusMissing: { backgroundColor: '#f59e0b' },
-  panel: { backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 12, padding: 14, marginBottom: 14 },
-  sectionTitle: { color: '#e2e8f0', fontSize: 16, fontWeight: '700', marginBottom: 10 },
-  helpText: { color: '#94a3b8', fontSize: 13, lineHeight: 19, marginBottom: 10 },
-  input: { backgroundColor: '#0b1220', borderColor: '#334155', borderWidth: 1, borderRadius: 8, color: '#f8fafc', paddingHorizontal: 12, paddingVertical: 10, marginBottom: 10 },
-  primaryButton: { backgroundColor: '#2563eb', paddingVertical: 13, borderRadius: 8, alignItems: 'center' },
-  secondaryButton: { backgroundColor: '#475569', paddingVertical: 13, borderRadius: 8, alignItems: 'center' },
-  playButton: { backgroundColor: '#059669', borderRadius: 9, paddingVertical: 15, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 9 },
-  stopButton: { backgroundColor: '#dc2626' },
-  playIcon: { color: '#fff', fontSize: 18, fontWeight: '800' },
-  buttonText: { color: '#fff', fontWeight: '800', fontSize: 14 },
-  settingsRow: { flexDirection: 'row', gap: 12, marginBottom: 12 },
-  settingItem: { flex: 1 },
-  settingLabel: { color: '#94a3b8', fontSize: 12, marginBottom: 5 },
-  smallInput: { backgroundColor: '#0b1220', borderColor: '#334155', borderWidth: 1, borderRadius: 8, color: '#f8fafc', paddingHorizontal: 10, paddingVertical: 9 },
-  resultBox: { backgroundColor: '#0f2b25', borderColor: '#10b981', borderWidth: 1, borderRadius: 8, padding: 10, marginTop: 12 },
-  resultTitle: { color: '#6ee7b7', fontWeight: '800', marginBottom: 4 },
-  resultText: { color: '#d1fae5', fontSize: 13, marginTop: 2 },
-  listTitle: { color: '#e2e8f0', fontSize: 18, fontWeight: '800', marginTop: 4, marginBottom: 10 },
-  templateCard: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 10, padding: 9, marginBottom: 9 },
-  templateCardSelected: { borderColor: '#38bdf8', backgroundColor: '#10263b' },
-  preview: { width: 76, height: 76, borderRadius: 7, backgroundColor: '#020617' },
-  previewEmpty: { alignItems: 'center', justifyContent: 'center' },
-  previewEmptyText: { color: '#64748b', fontSize: 11 },
-  templateInfo: { flex: 1, marginHorizontal: 10 },
-  templateName: { color: '#f8fafc', fontSize: 15, fontWeight: '700' },
-  templateMeta: { color: '#94a3b8', fontSize: 11, marginTop: 5 },
-  selectedLabel: { color: '#64748b', fontSize: 11, marginTop: 7 },
-  selectedLabelActive: { color: '#38bdf8', fontWeight: '700' },
-  deleteButton: { backgroundColor: '#3f1d2a', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 7 },
-  deleteButtonText: { color: '#fda4af', fontSize: 11, fontWeight: '700' },
-  emptyBox: { backgroundColor: '#111c31', borderRadius: 10, padding: 18, alignItems: 'center' },
-  emptyText: { color: '#cbd5e1', fontWeight: '700' },
-  emptyHelp: { color: '#64748b', fontSize: 12, marginTop: 6, textAlign: 'center' },
-  inAppFloatingBar: { position: 'absolute', left: 16, right: 16, bottom: 18, backgroundColor: '#1e293b', borderColor: '#38bdf8', borderWidth: 1, borderRadius: 30, paddingVertical: 9, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', elevation: 12 },
-  floatingText: { color: '#f8fafc', fontWeight: '700' },
-  floatingStop: { backgroundColor: '#dc2626', borderRadius: 20, paddingVertical: 8, paddingHorizontal: 12 },
-  floatingStopText: { color: '#fff', fontWeight: '800' },
-  footer: { height: 30 },
+  safeArea: { flex: 1, backgroundColor: '#0b1220' }, home: { flex: 1, justifyContent: 'center', padding: 24 }, brand: { color: '#f8fafc', fontSize: 30, fontWeight: '800', textAlign: 'center' }, homeSubtitle: { color: '#94a3b8', textAlign: 'center', marginTop: 8, marginBottom: 34 }, homeButton: { backgroundColor: '#2563eb', borderRadius: 12, paddingVertical: 18, alignItems: 'center', marginBottom: 14 }, textButton: { backgroundColor: '#475569' }, homeButtonText: { color: '#fff', fontSize: 16, fontWeight: '800' }, content: { padding: 16, paddingBottom: 40 }, header: { flexDirection: 'row', alignItems: 'center', marginBottom: 20 }, back: { color: '#38bdf8', fontSize: 42, lineHeight: 42, paddingRight: 10 }, headerText: { flex: 1 }, title: { color: '#f8fafc', fontSize: 24, fontWeight: '800' }, subtitle: { color: '#94a3b8', fontSize: 13, marginTop: 5 }, addPanel: { backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 12, padding: 13, marginBottom: 16 }, input: { backgroundColor: '#0b1220', borderColor: '#334155', borderWidth: 1, borderRadius: 8, color: '#f8fafc', paddingHorizontal: 12, paddingVertical: 11, marginBottom: 9 }, addButton: { backgroundColor: '#2563eb', borderRadius: 8, paddingVertical: 13, alignItems: 'center' }, buttonText: { color: '#fff', fontWeight: '800' }, imageRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 12, padding: 10, marginBottom: 10 }, preview: { width: 70, height: 70, borderRadius: 8, backgroundColor: '#020617' }, previewEmpty: { alignItems: 'center', justifyContent: 'center' }, previewEmptyText: { color: '#64748b', fontSize: 11 }, nameInput: { flex: 1, color: '#f8fafc', borderBottomColor: '#38bdf8', borderBottomWidth: 1, marginHorizontal: 12, paddingVertical: 8 }, textRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 12, padding: 15, marginBottom: 10 }, textIcon: { width: 36, height: 36, borderRadius: 9, backgroundColor: '#16365a', alignItems: 'center', justifyContent: 'center', marginRight: 12 }, textIconLabel: { color: '#7dd3fc', fontSize: 21, fontWeight: '800' }, textTitle: { flex: 1, color: '#f8fafc', fontSize: 14, fontWeight: '700' }, delete: { color: '#fb7185', fontSize: 27, paddingLeft: 10 }, empty: { color: '#94a3b8', textAlign: 'center', marginTop: 35 }, error: { position: 'absolute', bottom: 8, left: 16, right: 16, color: '#fda4af', textAlign: 'center' },
 });
