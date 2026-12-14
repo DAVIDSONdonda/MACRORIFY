@@ -1,592 +1,427 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  StyleSheet,
-  Text,
-  View,
-  Image,
-  TouchableOpacity,
-  ActivityIndicator,
   Alert,
-  ScrollView,
-  TextInput,
+  FlatList,
+  Image,
+  NativeEventEmitter,
+  NativeModules,
   SafeAreaView,
   StatusBar,
-  Vibration
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
-import { useAudioPlayer } from 'expo-audio';
 
-const DEFAULT_SERVER_URL = 'https://only-faucet.onrender.com';
-const GRID_COLS = 23; 
-const GRID_ROWS = 14; 
+/**
+ * Module Android attendu.
+ *
+ * Ce module doit être implémenté en Kotlin pour fournir :
+ * - l’autorisation MediaProjection ;
+ * - la fenêtre flottante au-dessus des autres applications ;
+ * - la capture d’une image modèle ;
+ * - la capture de la zone de recherche ;
+ * - la détection et le clic automatique ;
+ * - la sauvegarde locale des modèles.
+ */
+const { ScreenDetector } = NativeModules;
+const detectorEvents = ScreenDetector
+  ? new NativeEventEmitter(ScreenDetector)
+  : null;
+
+const DEFAULT_THRESHOLD = 0.8;
+const DEFAULT_DELAY_MS = 1000;
 
 export default function App() {
-  const taskAlertPlayer = useAudioPlayer(require('./assets/task-alert.wav'));
-  const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
-  const [connected, setConnected] = useState(false);
-  const [connectionState, setConnectionState] = useState('connecting');
+  const [templates, setTemplates] = useState([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState(null);
+  const [templateName, setTemplateName] = useState('');
+  const [threshold, setThreshold] = useState('80');
+  const [delay, setDelay] = useState(String(DEFAULT_DELAY_MS));
+  const [isDetecting, setIsDetecting] = useState(false);
+  const [lastDetection, setLastDetection] = useState(null);
+  const [nativeReady, setNativeReady] = useState(Boolean(ScreenDetector));
 
-  const [loading, setLoading] = useState(false);
-  const [jobId, setJobId] = useState(null);
-  const [expiredJobId, setExpiredJobId] = useState(null);
-  const [imageUrl, setImageUrl] = useState(null);
-  const [imageNaturalSize, setImageNaturalSize] = useState({ width: 1, height: 1 });
+  const subscriptionsRef = useRef([]);
 
-  const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
+  const selectedTemplate = useMemo(
+    () => templates.find((item) => item.id === selectedTemplateId) || null,
+    [templates, selectedTemplateId]
+  );
 
-  const [cropTopPct, setCropTopPct] = useState(0.32);
-  const [cropBottomPct, setCropBottomPct] = useState(1.0);
-  const [cropLeftPct, setCropLeftPct] = useState(0.0);
-  const [cropRightPct, setCropRightPct] = useState(0.98);
-  const [showCropControls, setShowCropControls] = useState(false);
-  const [smartCropEnabled, setSmartCropEnabled] = useState(false);
+  useEffect(() => {
+    loadTemplates();
 
-  const [selectedPoints, setSelectedPoints] = useState([]);
-  const [pendingJobs, setPendingJobs] = useState([]);
-  const socketRef = useRef(null);
-  const activeJobRef = useRef(null);
-  const pendingJobsRef = useRef([]);
-  const pingTimerRef = useRef(null);
-  const reconnectTimerRef = useRef(null);
-  const manualCloseRef = useRef(false);
+    if (!detectorEvents) return undefined;
 
-  const updatePendingJobs = (jobs) => {
-    pendingJobsRef.current = jobs;
-    setPendingJobs(jobs);
+    subscriptionsRef.current = [
+      detectorEvents.addListener('templateSaved', handleTemplateSaved),
+      detectorEvents.addListener('templatesLoaded', handleTemplatesLoaded),
+      detectorEvents.addListener('detectionResult', handleDetectionResult),
+      detectorEvents.addListener('detectionStarted', () => setIsDetecting(true)),
+      detectorEvents.addListener('detectionStopped', () => setIsDetecting(false)),
+      detectorEvents.addListener('detectorError', handleNativeError),
+    ];
+
+    return () => {
+      subscriptionsRef.current.forEach((subscription) => subscription.remove());
+      subscriptionsRef.current = [];
+    };
+  }, []);
+
+  const showNativeUnavailable = () => {
+    Alert.alert(
+      'Module Android requis',
+      'La capture au-dessus des autres applications nécessite le module natif Kotlin ScreenDetector. App.js est prêt à communiquer avec ce module, mais il doit encore être ajouté au projet Android.'
+    );
   };
 
-  const displayJob = (job, signal = 'none') => {
-    activeJobRef.current = job.id;
-    setJobId(job.id);
-    setExpiredJobId(null);
-    setImageUrl(job.imageDataUrl);
-    setSelectedPoints([]);
-    setLoading(false);
+  const loadTemplates = async () => {
+    if (!ScreenDetector?.getTemplates) return;
 
-    if (signal === 'sound') {
-      try {
-        taskAlertPlayer.seekTo(0);
-        taskAlertPlayer.play();
-      } catch (error) {
-        console.warn('Impossible de jouer le son de nouvelle tâche :', error);
-      }
+    try {
+      const savedTemplates = await ScreenDetector.getTemplates();
+      handleTemplatesLoaded({ templates: savedTemplates || [] });
+    } catch (error) {
+      handleNativeError({ message: error.message });
     }
   };
 
-  const displayNextPendingJob = () => {
-    const [nextJob, ...remainingJobs] = pendingJobsRef.current;
-    if (!nextJob) return false;
-    updatePendingJobs(remainingJobs);
-    displayJob(nextJob);
+  const handleTemplatesLoaded = ({ templates: savedTemplates = [] }) => {
+    setTemplates(savedTemplates);
+    setSelectedTemplateId((currentId) => {
+      if (currentId && savedTemplates.some((item) => item.id === currentId)) {
+        return currentId;
+      }
+      return savedTemplates[0]?.id || null;
+    });
+  };
+
+  const handleTemplateSaved = ({ template }) => {
+    if (!template) return;
+    setTemplates((current) => {
+      const withoutOldVersion = current.filter((item) => item.id !== template.id);
+      return [template, ...withoutOldVersion];
+    });
+    setSelectedTemplateId(template.id);
+    setTemplateName('');
+  };
+
+  const handleDetectionResult = (result) => {
+    setLastDetection(result);
+  };
+
+  const handleNativeError = ({ message }) => {
+    Alert.alert('Erreur Android', message || 'Une erreur inconnue est survenue.');
+  };
+
+  const requireNativeModule = () => {
+    if (!ScreenDetector) {
+      showNativeUnavailable();
+      return false;
+    }
     return true;
   };
 
-  const finishDisplayedJob = () => {
-    setSelectedPoints([]);
-    if (pendingJobsRef.current.length > 0) {
-      Vibration.vibrate([0, 200, 120, 200]);
-      displayNextPendingJob();
-    } else {
-      activeJobRef.current = null;
-      setImageUrl(null);
-      setJobId(null);
-    }
-  };
+  const captureTemplate = async () => {
+    if (!requireNativeModule() || !ScreenDetector.startTemplateCapture) return;
 
-  useEffect(() => {
-    if (!imageUrl) return;
-    Image.getSize(imageUrl, (width, height) => {
-      setImageNaturalSize({ width, height });
+    const name = templateName.trim() || `Image ${templates.length + 1}`;
 
-      if (smartCropEnabled) {
-        const estimatedHeaderPx = Math.max(120, Math.round(width * 0.255));
-        const topRatio = Math.min(0.65, Math.max(0.15, estimatedHeaderPx / height));
-        setCropTopPct(Number(topRatio.toFixed(3)));
-        setCropBottomPct(1.0);
-        setCropLeftPct(0.0);
-        setCropRightPct(1.0);
-      }
-    }, () => {});
-  }, [imageUrl, smartCropEnabled]);
-
-  const connectSocket = () => {
-    const cleanBase = serverUrl.trim().replace(/\/$/, '');
-    const wsUrl = cleanBase
-      .replace(/^https:/i, 'wss:')
-      .replace(/^http:/i, 'ws:');
-
-    if (!/^wss?:\/\//i.test(wsUrl)) {
-      Alert.alert('URL invalide', 'Utilisez une URL http:// ou https:// valide.');
-      return;
-    }
-
-    if (socketRef.current && [WebSocket.OPEN, WebSocket.CONNECTING].includes(socketRef.current.readyState)) {
-      return;
-    }
-
-    setConnectionState('connecting');
-    setLoading(true);
-    const socket = new WebSocket(wsUrl);
-    socketRef.current = socket;
-
-    socket.onopen = () => {
-      setConnected(true);
-      setConnectionState('connected');
-      setLoading(false);
-      socket.send(JSON.stringify({ type: 'register_mobile' }));
-
-      clearInterval(pingTimerRef.current);
-      pingTimerRef.current = setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 5 * 60 * 1000);
-    };
-
-    socket.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-
-        if (data.type === 'new_job' && data.id && data.imageDataUrl) {
-          if (
-            activeJobRef.current === data.id ||
-            pendingJobsRef.current.some((job) => job.id === data.id)
-          ) {
-            return;
-          }
-
-          if (activeJobRef.current) {
-            updatePendingJobs([...pendingJobsRef.current, data]);
-          } else if (pendingJobsRef.current.length > 0) {
-            const [nextJob, ...remainingJobs] = pendingJobsRef.current;
-            updatePendingJobs([...remainingJobs, data]);
-            displayJob(nextJob);
-          } else {
-            displayJob(data, 'sound');
-          }
-          return;
-        }
-
-        if (data.type === 'job_expired') {
-          if (data.id && data.id === activeJobRef.current) {
-            setSelectedPoints([]);
-            if (pendingJobsRef.current.length > 0) {
-              Vibration.vibrate([0, 200, 120, 200]);
-              displayNextPendingJob();
-            } else {
-              activeJobRef.current = null;
-              setImageUrl(null);
-              setJobId(null);
-              setExpiredJobId(data.id);
-              setLoading(false);
-            }
-          } else {
-            updatePendingJobs(pendingJobsRef.current.filter((job) => job.id !== data.id));
-          }
-          return;
-        }
-
-        if (data.type === 'error') {
-          Alert.alert('Erreur serveur', data.error || 'Erreur WebSocket.');
-        }
-      } catch (error) {
-        console.error('Message WebSocket invalide :', error);
-      }
-    };
-
-    socket.onerror = () => {
-      setConnected(false);
-      setConnectionState('disconnected');
-      setLoading(false);
-    };
-
-    socket.onclose = () => {
-      setConnected(false);
-      setConnectionState('disconnected');
-      clearInterval(pingTimerRef.current);
-      pingTimerRef.current = null;
-      if (!manualCloseRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = setTimeout(connectSocket, 5000);
-      }
-    };
-  };
-
-  useEffect(() => {
-    manualCloseRef.current = false;
-    connectSocket();
-
-    return () => {
-      manualCloseRef.current = true;
-      clearTimeout(reconnectTimerRef.current);
-      clearInterval(pingTimerRef.current);
-      if (socketRef.current) {
-        socketRef.current.close();
-        socketRef.current = null;
-      }
-    };
-  }, [serverUrl]);
-
-  const getCropRectPixels = () => {
-    const { width, height } = containerSize;
-    return {
-      left: width * cropLeftPct,
-      top: height * cropTopPct,
-      right: width * cropRightPct,
-      bottom: height * cropBottomPct,
-      cropWidth: width * (cropRightPct - cropLeftPct),
-      cropHeight: height * (cropBottomPct - cropTopPct),
-    };
-  };
-
-  const applySmartCrop = () => {
-    const { width, height } = imageNaturalSize;
-    if (width <= 1 || height <= 1) return;
-
-    // Le serveur compose l’image avec un en-tête d’au moins 120 px,
-    // puis place la zone de jeu jusqu’en bas de l’image.
-    const estimatedHeaderPx = Math.max(120, Math.round(width * 0.255));
-    const topRatio = Math.min(0.65, Math.max(0.15, estimatedHeaderPx / height));
-
-    setCropTopPct(Number(topRatio.toFixed(3)));
-    setCropBottomPct(1.0);
-    setCropLeftPct(0.0);
-    setCropRightPct(1.0);
-    setShowCropControls(true);
-  };
-
-  const toggleSmartCrop = () => {
-    const nextValue = !smartCropEnabled;
-    setSmartCropEnabled(nextValue);
-    if (nextValue) applySmartCrop();
-  };
-
-  const pointToGridCell = (pt) => {
-    const rect = getCropRectPixels();
-    if (rect.cropWidth <= 0 || rect.cropHeight <= 0) return null;
-
-    const relX = pt.x - rect.left;
-    const relY = pt.y - rect.top;
-
-    const colWidth = rect.cropWidth / GRID_COLS;
-    const rowHeight = rect.cropHeight / GRID_ROWS;
-
-    let colIdx = Math.floor(relX / colWidth);
-    let rowIdx = Math.floor(relY / rowHeight);
-
-    colIdx = Math.max(0, Math.min(GRID_COLS - 1, colIdx));
-    rowIdx = Math.max(0, Math.min(GRID_ROWS - 1, rowIdx));
-
-    let colLetter = '';
-    let tempCol = colIdx + 1;
-    while (tempCol > 0) {
-      const modulo = (tempCol - 1) % 26;
-      colLetter = String.fromCharCode(65 + modulo) + colLetter;
-      tempCol = Math.floor((tempCol - modulo) / 26);
-    }
-
-    return `${colLetter};${rowIdx + 1}`;
-  };
-
-  const handleImagePress = (event) => {
-    if (!imageUrl) return;
-    const { locationX, locationY } = event.nativeEvent;
-    const rect = getCropRectPixels();
-
-    if (
-      locationX < rect.left ||
-      locationX > rect.right ||
-      locationY < rect.top ||
-      locationY > rect.bottom
-    ) {
-      Alert.alert('Hors zone', 'Touchez à l’intérieur du cadre vert de la scène.');
-      return;
-    }
-
-    if (selectedPoints.length < 2) {
-      setSelectedPoints([...selectedPoints, { x: locationX, y: locationY }]);
-    } else {
-      setSelectedPoints([{ x: locationX, y: locationY }]);
-    }
-  };
-
-  const getFormattedResponse = () => {
-    if (selectedPoints.length !== 2) return null;
-    const cells = selectedPoints.map(pointToGridCell).filter(Boolean);
-    if (cells.length !== 2) return null;
-    return cells.join('\n');
-  };
-
-  const requestReloadPage = () => {
-    if (!expiredJobId) return;
-
-    const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      Alert.alert('Connexion indisponible', 'Reconnectez l’application à Render.');
-      return;
-    }
-
-    socket.send(JSON.stringify({
-      type: 'reload_extension_page',
-      id: expiredJobId,
-    }));
-    setExpiredJobId(null);
-  };
-
-  const sendResultToServer = async () => {
-    const formattedAnswer = getFormattedResponse();
-    if (!formattedAnswer) return;
-
-    setLoading(true);
     try {
-      const socket = socketRef.current;
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
-        throw new Error('La connexion WebSocket n’est pas active.');
-      }
-
-      socket.send(JSON.stringify({
-        type: 'submit_result',
-        id: jobId,
-        response: formattedAnswer,
-      }));
-
-      finishDisplayedJob();
+      await ScreenDetector.startTemplateCapture({ name });
     } catch (error) {
-      Alert.alert('Échec', error.message);
-    } finally {
-      setLoading(false);
+      handleNativeError({ message: error.message });
     }
   };
 
-  const cropRect = getCropRectPixels();
-  const previewResult = getFormattedResponse();
-  const aspectRatio =
-    imageNaturalSize.width > 1 && imageNaturalSize.height > 1
-      ? imageNaturalSize.width / imageNaturalSize.height
-      : 1.15;
+  const captureSearchRegion = async () => {
+    if (!requireNativeModule() || !ScreenDetector.startSearchRegionCapture) return;
+
+    try {
+      await ScreenDetector.startSearchRegionCapture();
+      Alert.alert(
+        'Zone enregistrée',
+        'La zone de recherche a été sauvegardée pour la détection.'
+      );
+    } catch (error) {
+      handleNativeError({ message: error.message });
+    }
+  };
+
+  const startDetection = async () => {
+    if (!selectedTemplate) {
+      Alert.alert('Aucune image', 'Sélectionnez d’abord une image à détecter.');
+      return;
+    }
+
+    if (!requireNativeModule() || !ScreenDetector.startDetection) return;
+
+    const parsedThreshold = Number(threshold) / 100;
+    const parsedDelay = Number(delay);
+
+    if (!Number.isFinite(parsedThreshold) || parsedThreshold < 0.5 || parsedThreshold > 1) {
+      Alert.alert('Seuil invalide', 'Utilisez une valeur entre 50 et 100 %.');
+      return;
+    }
+
+    if (!Number.isFinite(parsedDelay) || parsedDelay < 100) {
+      Alert.alert('Délai invalide', 'Le délai doit être supérieur ou égal à 100 ms.');
+      return;
+    }
+
+    try {
+      setLastDetection(null);
+      await ScreenDetector.startDetection({
+        templateId: selectedTemplate.id,
+        threshold: parsedThreshold,
+        delayMs: parsedDelay,
+        clickOnMatch: true,
+      });
+      setIsDetecting(true);
+    } catch (error) {
+      handleNativeError({ message: error.message });
+    }
+  };
+
+  const stopDetection = async () => {
+    if (!ScreenDetector?.stopDetection) {
+      setIsDetecting(false);
+      return;
+    }
+
+    try {
+      await ScreenDetector.stopDetection();
+      setIsDetecting(false);
+    } catch (error) {
+      handleNativeError({ message: error.message });
+    }
+  };
+
+  const deleteTemplate = (template) => {
+    Alert.alert(
+      'Supprimer cette image ?',
+      `L’image « ${template.name} » sera supprimée de l’application.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Supprimer',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              if (ScreenDetector?.deleteTemplate) {
+                await ScreenDetector.deleteTemplate(template.id);
+              }
+              const remaining = templates.filter((item) => item.id !== template.id);
+              setTemplates(remaining);
+              if (selectedTemplateId === template.id) {
+                setSelectedTemplateId(remaining[0]?.id || null);
+              }
+            } catch (error) {
+              handleNativeError({ message: error.message });
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const renderTemplate = ({ item }) => {
+    const selected = item.id === selectedTemplateId;
+
+    return (
+      <TouchableOpacity
+        style={[styles.templateCard, selected && styles.templateCardSelected]}
+        onPress={() => setSelectedTemplateId(item.id)}
+      >
+        {item.previewUri || item.uri ? (
+          <Image source={{ uri: item.previewUri || item.uri }} style={styles.preview} />
+        ) : (
+          <View style={[styles.preview, styles.previewEmpty]}>
+            <Text style={styles.previewEmptyText}>Aperçu</Text>
+          </View>
+        )}
+
+        <View style={styles.templateInfo}>
+          <Text style={styles.templateName} numberOfLines={1}>{item.name}</Text>
+          <Text style={styles.templateMeta}>
+            {item.width && item.height ? `${item.width} × ${item.height}` : 'Image enregistrée'}
+          </Text>
+          <Text style={[styles.selectedLabel, selected && styles.selectedLabelActive]}>
+            {selected ? 'Sélectionnée' : 'Toucher pour sélectionner'}
+          </Text>
+        </View>
+
+        <TouchableOpacity style={styles.deleteButton} onPress={() => deleteTemplate(item)}>
+          <Text style={styles.deleteButtonText}>Suppr.</Text>
+        </TouchableOpacity>
+      </TouchableOpacity>
+    );
+  };
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="light-content" backgroundColor="#0b1220" />
-      <ScrollView contentContainerStyle={styles.scrollContainer}>
-        <View style={styles.header}>
-          <Text style={styles.title}>ONLY-FAUCET Mobile</Text>
-          <TouchableOpacity
-            style={styles.connectionBadge}
-            onPress={connectSocket}
-          >
-            <View
-              style={[
-                styles.connectionDot,
-                connectionState === 'connected'
-                  ? styles.dotConnected
-                  : connectionState === 'connecting'
-                    ? styles.dotConnecting
-                    : styles.dotDisconnected,
-              ]}
-            />
-            <Text style={styles.pollText}>
-              {connectionState === 'connected'
-                ? 'Render : connecté'
-                : connectionState === 'connecting'
-                  ? 'Render : connexion…'
-                  : 'Render : déconnecté'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.serverRow}>
-          <TextInput
-            style={styles.serverInput}
-            value={serverUrl}
-            onChangeText={setServerUrl}
-            placeholder="https://only-faucet.onrender.com"
-            placeholderTextColor="#64748b"
-            autoCapitalize="none"
-          />
-          <TouchableOpacity style={styles.refreshBtn} onPress={connectSocket} disabled={loading}>
-            <Text style={styles.refreshBtnText}>Charger</Text>
-          </TouchableOpacity>
-        </View>
-
-        {loading && <ActivityIndicator size="large" color="#3b82f6" style={styles.loader} />}
-
-        {imageUrl ? (
-          <View style={styles.workspace}>
-            <View style={styles.toolbar}>
+      <FlatList
+        data={templates}
+        keyExtractor={(item) => String(item.id)}
+        renderItem={renderTemplate}
+        contentContainerStyle={styles.content}
+        ListHeaderComponent={(
+          <>
+            <View style={styles.header}>
               <View>
-                <Text style={styles.jobLabel}>Tâche : {String(jobId).slice(0, 8)}…</Text>
-                {pendingJobs.length > 0 && (
-                  <Text style={styles.pendingLabel}>{pendingJobs.length} tâche(s) en attente</Text>
-                )}
+                <Text style={styles.title}>Image Detector</Text>
+                <Text style={styles.subtitle}>Détection Android en temps réel</Text>
               </View>
-              <TouchableOpacity
-                style={[styles.smartCropBtn, smartCropEnabled && styles.smartCropBtnActive]}
-                onPress={toggleSmartCrop}
-              >
-                <Text style={styles.smartCropText}>
-                  {smartCropEnabled ? 'Auto : ON' : 'Ajustement intelligent'}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.adjustToggleBtn}
-                onPress={() => setShowCropControls(!showCropControls)}
-              >
-                <Text style={styles.adjustToggleText}>
-                  {showCropControls ? 'Masquer ajustement' : 'Ajuster cadre'}
-                </Text>
+              <View style={[styles.statusDot, nativeReady ? styles.statusReady : styles.statusMissing]} />
+            </View>
+
+            <View style={styles.panel}>
+              <Text style={styles.sectionTitle}>1. Enregistrer une image modèle</Text>
+              <TextInput
+                value={templateName}
+                onChangeText={setTemplateName}
+                placeholder="Nom de l’image, par exemple Bouton rouge"
+                placeholderTextColor="#64748b"
+                style={styles.input}
+              />
+              <TouchableOpacity style={styles.primaryButton} onPress={captureTemplate}>
+                <Text style={styles.buttonText}>Extraire avec la boîte flottante</Text>
               </TouchableOpacity>
             </View>
 
-            {showCropControls && (
-              <View style={styles.cropControlsBox}>
-                <View style={styles.cropControlRow}>
-                  <Text style={styles.cropLabel}>Haut :</Text>
-                  <TouchableOpacity style={styles.stepBtn} onPress={() => setCropTopPct(v => Math.max(0, +(v - 0.01).toFixed(2)))}>
-                    <Text style={styles.stepBtnText}>▲</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.stepBtn} onPress={() => setCropTopPct(v => Math.min(0.8, +(v + 0.01).toFixed(2)))}>
-                    <Text style={styles.stepBtnText}>▼</Text>
-                  </TouchableOpacity>
-                </View>
-                <View style={styles.cropControlRow}>
-                  <Text style={styles.cropLabel}>Bas :</Text>
-                  <TouchableOpacity style={styles.stepBtn} onPress={() => setCropBottomPct(v => Math.max(0.5, +(v - 0.01).toFixed(2)))}>
-                    <Text style={styles.stepBtnText}>▲</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.stepBtn} onPress={() => setCropBottomPct(v => Math.min(1.0, +(v + 0.01).toFixed(2)))}>
-                    <Text style={styles.stepBtnText}>▼</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
-
-            <TouchableOpacity
-              activeOpacity={1}
-              onPress={handleImagePress}
-              onLayout={(e) => setContainerSize(e.nativeEvent.layout)}
-              style={[styles.imageWrapper, { aspectRatio }]}
-            >
-              <Image source={{ uri: imageUrl }} style={styles.fullImage} resizeMode="stretch" />
-
-              {containerSize.width > 0 && (
-                <View
-                  pointerEvents="none"
-                  style={[
-                    styles.cropOverlay,
-                    {
-                      left: cropRect.left,
-                      top: cropRect.top,
-                      width: cropRect.cropWidth,
-                      height: cropRect.cropHeight,
-                    },
-                  ]}
-                />
-              )}
-
-              {selectedPoints.map((pt, idx) => {
-                const cellCode = pointToGridCell(pt);
-                return (
-                  <View key={idx} pointerEvents="none" style={[styles.markerContainer, { left: pt.x - 16, top: pt.y - 16 }]}>
-                    <View style={styles.markerCircle}>
-                      <Text style={styles.markerNumber}>{idx + 1}</Text>
-                    </View>
-                    {cellCode && <Text style={styles.markerBadge}>{cellCode}</Text>}
-                  </View>
-                );
-              })}
-            </TouchableOpacity>
-
-            <View style={styles.previewBox}>
-              <Text style={styles.previewTitle}>Sélection ({selectedPoints.length}/2) :</Text>
-              <Text style={styles.previewCode}>
-                {selectedPoints.length === 0
-                  ? 'Touchez les 2 monstres'
-                  : selectedPoints.map((p, i) => `M${i + 1} → ${pointToGridCell(p)}`).join(' | ')}
+            <View style={styles.panel}>
+              <Text style={styles.sectionTitle}>2. Définir la zone de recherche</Text>
+              <Text style={styles.helpText}>
+                Une boîte redimensionnable apparaîtra au-dessus des applications.
               </Text>
+              <TouchableOpacity style={styles.secondaryButton} onPress={captureSearchRegion}>
+                <Text style={styles.buttonText}>Choisir la zone de recherche</Text>
+              </TouchableOpacity>
             </View>
 
-            <View style={styles.actionsRow}>
-              <TouchableOpacity style={[styles.actionBtn, styles.clearBtn]} onPress={() => setSelectedPoints([])}>
-                <Text style={styles.actionBtnText}>Effacer</Text>
-              </TouchableOpacity>
+            <View style={styles.panel}>
+              <Text style={styles.sectionTitle}>3. Détection</Text>
+              <View style={styles.settingsRow}>
+                <View style={styles.settingItem}>
+                  <Text style={styles.settingLabel}>Seuil (%)</Text>
+                  <TextInput
+                    value={threshold}
+                    onChangeText={setThreshold}
+                    keyboardType="numeric"
+                    style={styles.smallInput}
+                  />
+                </View>
+                <View style={styles.settingItem}>
+                  <Text style={styles.settingLabel}>Délai (ms)</Text>
+                  <TextInput
+                    value={delay}
+                    onChangeText={setDelay}
+                    keyboardType="numeric"
+                    style={styles.smallInput}
+                  />
+                </View>
+              </View>
+
               <TouchableOpacity
-                style={[styles.actionBtn, styles.submitBtn, selectedPoints.length !== 2 && styles.disabledBtn]}
-                onPress={sendResultToServer}
-                disabled={selectedPoints.length !== 2 || loading}
+                style={[styles.playButton, isDetecting && styles.stopButton]}
+                onPress={isDetecting ? stopDetection : startDetection}
               >
-                <Text style={styles.actionBtnText}>Envoyer</Text>
+                <Text style={styles.playIcon}>{isDetecting ? '■' : '▶'}</Text>
+                <Text style={styles.buttonText}>
+                  {isDetecting ? 'Arrêter la détection' : 'Lancer la détection'}
+                </Text>
               </TouchableOpacity>
+
+              {lastDetection && (
+                <View style={styles.resultBox}>
+                  <Text style={styles.resultTitle}>Dernière détection</Text>
+                  <Text style={styles.resultText}>
+                    {lastDetection.found ? 'Image trouvée' : 'Image non trouvée'}
+                    {typeof lastDetection.score === 'number'
+                      ? ` — ${(lastDetection.score * 100).toFixed(1)} %`
+                      : ''}
+                  </Text>
+                  {lastDetection.x != null && lastDetection.y != null && (
+                    <Text style={styles.resultText}>
+                      Position : X {Math.round(lastDetection.x)}, Y {Math.round(lastDetection.y)}
+                    </Text>
+                  )}
+                </View>
+              )}
             </View>
-          </View>
-        ) : (
-          <View style={styles.emptyState}>
-            {expiredJobId ? (
-              <>
-                <Text style={styles.expiredTitle}>La tâche a expiré après 2 minutes.</Text>
-                <Text style={styles.expiredText}>Appuie sur « Réessayer » pour recharger la page de l’extension.</Text>
-                <TouchableOpacity style={styles.reloadPageBtn} onPress={requestReloadPage}>
-                  <Text style={styles.actionBtnText}>Réessayer</Text>
-                </TouchableOpacity>
-              </>
-            ) : (
-              <Text style={styles.emptyTitle}>En attente d’une capture…</Text>
+
+            <Text style={styles.listTitle}>Images enregistrées ({templates.length})</Text>
+            {templates.length === 0 && (
+              <View style={styles.emptyBox}>
+                <Text style={styles.emptyText}>Aucune image enregistrée.</Text>
+                <Text style={styles.emptyHelp}>Utilisez « Extraire avec la boîte flottante » pour commencer.</Text>
+              </View>
             )}
-          </View>
+          </>
         )}
-      </ScrollView>
+        ListFooterComponent={<View style={styles.footer} />}
+      />
+
+      {isDetecting && (
+        <View style={styles.inAppFloatingBar}>
+          <Text style={styles.floatingText}>Détection active</Text>
+          <TouchableOpacity style={styles.floatingStop} onPress={stopDetection}>
+            <Text style={styles.floatingStopText}>■ Arrêter</Text>
+          </TouchableOpacity>
+        </View>
+      )}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: '#0b1220' },
-  scrollContainer: { padding: 14, paddingBottom: 40 },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
-  title: { fontSize: 19, fontWeight: 'bold', color: '#f1f5f9' },
-  connectionBadge: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 20, backgroundColor: '#1e293b', borderWidth: 1, borderColor: '#475569' },
-  connectionDot: { width: 9, height: 9, borderRadius: 5, marginRight: 7 },
-  dotConnected: { backgroundColor: '#22c55e' },
-  dotConnecting: { backgroundColor: '#f59e0b' },
-  dotDisconnected: { backgroundColor: '#ef4444' },
-  pollText: { color: '#ffffff', fontWeight: 'bold', fontSize: 12 },
-  serverRow: { flexDirection: 'row', gap: 8, marginBottom: 14 },
-  serverInput: { flex: 1, backgroundColor: '#1e293b', color: '#f8fafc', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: '#334155', fontSize: 13 },
-  refreshBtn: { backgroundColor: '#2563eb', justifyContent: 'center', paddingHorizontal: 16, borderRadius: 8 },
-  refreshBtnText: { color: '#ffffff', fontWeight: 'bold', fontSize: 13 },
-  loader: { marginVertical: 16 },
-  workspace: { width: '100%' },
-  toolbar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
-  jobLabel: { color: '#94a3b8', fontSize: 12 },
-  pendingLabel: { color: '#fbbf24', fontSize: 11, marginTop: 3 },
-  smartCropBtn: { backgroundColor: '#312e81', paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: '#6366f1' },
-  smartCropBtnActive: { backgroundColor: '#047857', borderColor: '#34d399' },
-  smartCropText: { color: '#ffffff', fontSize: 11, fontWeight: '700' },
-  adjustToggleBtn: { backgroundColor: '#1e293b', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: '#475569' },
-  adjustToggleText: { color: '#38bdf8', fontSize: 12, fontWeight: '600' },
-  cropControlsBox: { backgroundColor: '#1e293b', padding: 10, borderRadius: 8, marginBottom: 10, borderWidth: 1, borderColor: '#334155' },
-  cropControlRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginVertical: 4 },
-  cropLabel: { color: '#94a3b8', fontSize: 12, width: 60 },
-  stepBtn: { backgroundColor: '#334155', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6 },
-  stepBtnText: { color: '#f8fafc', fontSize: 12, fontWeight: '600' },
-  imageWrapper: { width: '100%', backgroundColor: '#000000', borderRadius: 8, overflow: 'hidden', borderWidth: 1, borderColor: '#475569' },
-  fullImage: { width: '100%', height: '100%' },
-  cropOverlay: { position: 'absolute', borderWidth: 2, borderColor: '#10b981', backgroundColor: 'rgba(16, 185, 129, 0.06)' },
-  markerContainer: { position: 'absolute', alignItems: 'center' },
-  markerCircle: { width: 32, height: 32, borderRadius: 16, backgroundColor: 'rgba(239, 68, 68, 0.9)', borderWidth: 2, borderColor: '#ffffff', justifyContent: 'center', alignItems: 'center' },
-  markerNumber: { color: '#ffffff', fontWeight: 'bold', fontSize: 14 },
-  markerBadge: { marginTop: 2, backgroundColor: '#0f172a', color: '#38bdf8', fontSize: 11, fontWeight: 'bold', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, overflow: 'hidden' },
-  previewBox: { backgroundColor: '#1e293b', padding: 10, borderRadius: 8, marginTop: 10, alignItems: 'center' },
-  previewTitle: { color: '#94a3b8', fontSize: 12, marginBottom: 4 },
-  previewCode: { color: '#10b981', fontWeight: 'bold', fontSize: 14 },
-  actionsRow: { flexDirection: 'row', gap: 10, marginTop: 12 },
-  actionBtn: { flex: 1, paddingVertical: 14, borderRadius: 8, alignItems: 'center' },
-  clearBtn: { backgroundColor: '#475569' },
-  submitBtn: { backgroundColor: '#10b981' },
-  disabledBtn: { backgroundColor: '#1e293b', opacity: 0.6 },
-  actionBtnText: { color: '#ffffff', fontWeight: 'bold', fontSize: 15 },
-  emptyState: { marginTop: 60, alignItems: 'center', paddingHorizontal: 20 },
-  emptyTitle: { color: '#e2e8f0', fontSize: 17, fontWeight: 'bold', marginBottom: 8 },
-  expiredTitle: { color: '#fbbf24', fontSize: 17, fontWeight: 'bold', textAlign: 'center', marginBottom: 8 },
-  expiredText: { color: '#cbd5e1', fontSize: 13, textAlign: 'center', marginBottom: 16 },
-  reloadPageBtn: { backgroundColor: '#2563eb', paddingHorizontal: 20, paddingVertical: 12, borderRadius: 8 }
+  content: { padding: 16, paddingBottom: 40 },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 },
+  title: { color: '#f8fafc', fontSize: 24, fontWeight: '800' },
+  subtitle: { color: '#94a3b8', fontSize: 13, marginTop: 4 },
+  statusDot: { width: 13, height: 13, borderRadius: 7 },
+  statusReady: { backgroundColor: '#22c55e' },
+  statusMissing: { backgroundColor: '#f59e0b' },
+  panel: { backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 12, padding: 14, marginBottom: 14 },
+  sectionTitle: { color: '#e2e8f0', fontSize: 16, fontWeight: '700', marginBottom: 10 },
+  helpText: { color: '#94a3b8', fontSize: 13, lineHeight: 19, marginBottom: 10 },
+  input: { backgroundColor: '#0b1220', borderColor: '#334155', borderWidth: 1, borderRadius: 8, color: '#f8fafc', paddingHorizontal: 12, paddingVertical: 10, marginBottom: 10 },
+  primaryButton: { backgroundColor: '#2563eb', paddingVertical: 13, borderRadius: 8, alignItems: 'center' },
+  secondaryButton: { backgroundColor: '#475569', paddingVertical: 13, borderRadius: 8, alignItems: 'center' },
+  playButton: { backgroundColor: '#059669', borderRadius: 9, paddingVertical: 15, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 9 },
+  stopButton: { backgroundColor: '#dc2626' },
+  playIcon: { color: '#fff', fontSize: 18, fontWeight: '800' },
+  buttonText: { color: '#fff', fontWeight: '800', fontSize: 14 },
+  settingsRow: { flexDirection: 'row', gap: 12, marginBottom: 12 },
+  settingItem: { flex: 1 },
+  settingLabel: { color: '#94a3b8', fontSize: 12, marginBottom: 5 },
+  smallInput: { backgroundColor: '#0b1220', borderColor: '#334155', borderWidth: 1, borderRadius: 8, color: '#f8fafc', paddingHorizontal: 10, paddingVertical: 9 },
+  resultBox: { backgroundColor: '#0f2b25', borderColor: '#10b981', borderWidth: 1, borderRadius: 8, padding: 10, marginTop: 12 },
+  resultTitle: { color: '#6ee7b7', fontWeight: '800', marginBottom: 4 },
+  resultText: { color: '#d1fae5', fontSize: 13, marginTop: 2 },
+  listTitle: { color: '#e2e8f0', fontSize: 18, fontWeight: '800', marginTop: 4, marginBottom: 10 },
+  templateCard: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111c31', borderColor: '#263653', borderWidth: 1, borderRadius: 10, padding: 9, marginBottom: 9 },
+  templateCardSelected: { borderColor: '#38bdf8', backgroundColor: '#10263b' },
+  preview: { width: 76, height: 76, borderRadius: 7, backgroundColor: '#020617' },
+  previewEmpty: { alignItems: 'center', justifyContent: 'center' },
+  previewEmptyText: { color: '#64748b', fontSize: 11 },
+  templateInfo: { flex: 1, marginHorizontal: 10 },
+  templateName: { color: '#f8fafc', fontSize: 15, fontWeight: '700' },
+  templateMeta: { color: '#94a3b8', fontSize: 11, marginTop: 5 },
+  selectedLabel: { color: '#64748b', fontSize: 11, marginTop: 7 },
+  selectedLabelActive: { color: '#38bdf8', fontWeight: '700' },
+  deleteButton: { backgroundColor: '#3f1d2a', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 7 },
+  deleteButtonText: { color: '#fda4af', fontSize: 11, fontWeight: '700' },
+  emptyBox: { backgroundColor: '#111c31', borderRadius: 10, padding: 18, alignItems: 'center' },
+  emptyText: { color: '#cbd5e1', fontWeight: '700' },
+  emptyHelp: { color: '#64748b', fontSize: 12, marginTop: 6, textAlign: 'center' },
+  inAppFloatingBar: { position: 'absolute', left: 16, right: 16, bottom: 18, backgroundColor: '#1e293b', borderColor: '#38bdf8', borderWidth: 1, borderRadius: 30, paddingVertical: 9, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', elevation: 12 },
+  floatingText: { color: '#f8fafc', fontWeight: '700' },
+  floatingStop: { backgroundColor: '#dc2626', borderRadius: 20, paddingVertical: 8, paddingHorizontal: 12 },
+  floatingStopText: { color: '#fff', fontWeight: '800' },
+  footer: { height: 30 },
 });
