@@ -5,6 +5,10 @@ on:
     branches:
       - main
       - master
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 concurrency:
@@ -40,6 +44,9 @@ jobs:
 
       - name: Installer les dépendances JavaScript
         run: npm ci
+
+      - name: Vérifier le bundle Expo Android
+        run: npx expo export --platform android
 
       - name: Générer Android seulement si absent
         run: |
