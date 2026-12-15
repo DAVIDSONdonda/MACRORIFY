@@ -46,6 +46,7 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
     private val preferences by lazy { context.getSharedPreferences("screen_detector", Context.MODE_PRIVATE) }
     private var pendingAction: String? = null
     private var pendingTemplateName: String = "Image"
+    private var pendingDetectionIntent: Intent? = null
     private var lastProjectionCode: Int? = null
     private var lastProjectionData: Intent? = null
 
@@ -89,14 +90,23 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
             override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
                 if (requestCode != REQUEST_MEDIA_PROJECTION) return
                 if (resultCode != Activity.RESULT_OK || data == null) {
+                    pendingDetectionIntent = null
                     emitError("Autorisation de capture d’écran refusée")
                     return
                 }
                 lastProjectionCode = resultCode
                 lastProjectionData = data
-                val action = pendingAction ?: return
-                startCaptureService(action, pendingTemplateName, resultCode, data)
-                pendingAction = null
+                val action = pendingAction
+                if (action != null) {
+                    startCaptureService(action, pendingTemplateName, resultCode, data)
+                    pendingAction = null
+                }
+                pendingDetectionIntent?.let { detectionIntent ->
+                    detectionIntent.putExtra("projectionCode", resultCode)
+                    detectionIntent.putExtra("projectionData", data)
+                    startIntent(detectionIntent)
+                    pendingDetectionIntent = null
+                }
             }
             override fun onNewIntent(intent: Intent) = Unit
         })
@@ -163,8 +173,15 @@ class ScreenDetectorModule(private val context: ReactApplicationContext) : React
         if (lastProjectionCode != null && lastProjectionData != null) {
             intent.putExtra("projectionCode", lastProjectionCode!!)
             intent.putExtra("projectionData", lastProjectionData)
+            startIntent(intent)
+            promise.resolve(null)
+            return
         }
-        startIntent(intent)
+        val activity = context.currentActivity
+        if (activity == null) { promise.reject("NO_ACTIVITY", "Aucune activité Android active."); return }
+        pendingDetectionIntent = intent
+        val manager = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+        activity.startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_MEDIA_PROJECTION)
         promise.resolve(null)
     }
 
