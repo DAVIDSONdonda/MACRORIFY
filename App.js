@@ -59,7 +59,24 @@ export default function App() {
   const closeTaskEditor = () => { setTasks((current) => current.map((task) => task.id === selectedTaskId ? { ...task, script: taskScript } : task)); setSelectedTaskId(null); };
 
   const withActionLock = async (operation, taskId) => { let release; const previous = actionLock.current; actionLock.current = new Promise((resolve) => { release = resolve; }); await previous; try { if (controls.current[taskId]?.stopped) return false; return await operation(); } finally { release(); } };
-  const detectorCall = async (kind, target) => { const names = { search_img: 'searchImage', clic_img: 'clickImage', search_txt: 'searchText', clic_txt: 'clickText' }; const method = names[kind]; if (!ScreenDetector?.[method]) throw new Error(`La commande ${kind} nécessite le module Android ${method}.`); return Boolean(await ScreenDetector[method](target)); };
+  const detectorCall = async (kind, target) => {
+    const isImage = kind.endsWith('_img');
+    const shouldClick = kind.startsWith('clic_');
+    if (!ScreenDetector?.startDetection || !events) throw new Error('Le module Android de détection n’est pas disponible.');
+    let templateId = null;
+    if (isImage) {
+      const template = templates.find((item) => item.name === target || item.id === target);
+      if (!template) throw new Error(`Image introuvable : ${target}`);
+      templateId = template.id;
+    }
+    return new Promise(async (resolve, reject) => {
+      let finished = false;
+      const finish = async (value) => { if (finished) return; finished = true; subscription.remove(); clearTimeout(timeout); try { if (ScreenDetector.stopDetection) await ScreenDetector.stopDetection(); } catch (_) {} resolve(Boolean(value)); };
+      const subscription = events.addListener('detectionResult', (result) => finish(result?.found));
+      const timeout = setTimeout(() => finish(false), 15000);
+      try { await ScreenDetector.startDetection({ templateId, targetText: isImage ? '' : target, delayMs: 250, clickOnMatch: shouldClick }); } catch (e) { if (!finished) { finished = true; subscription.remove(); clearTimeout(timeout); reject(e); } }
+    });
+  };
   const executeCommand = async (parsed, taskId) => {
     if (controls.current[taskId]?.stopped) return false;
     if (controls.current[taskId]?.paused) await new Promise((resolve) => { controls.current[taskId].resume = resolve; });
