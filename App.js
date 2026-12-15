@@ -82,7 +82,7 @@ export default function App() {
     if (controls.current[taskId]?.paused) await new Promise((resolve) => { controls.current[taskId].resume = resolve; });
     if (parsed.command === 'wait') { await sleep(parsed.seconds * 1000); return true; }
     let result = false; const attempts = parsed.frequency === 0 ? Number.MAX_SAFE_INTEGER : parsed.frequency;
-    for (let index = 0; index < attempts; index += 1) { if (controls.current[taskId]?.stopped) return false; result = parsed.command.startsWith('search_') ? await detectorCall(parsed.command, parsed.target) : await withActionLock(() => detectorCall(parsed.command, parsed.target), taskId); if (result) break; if (index + 1 < attempts) await sleep(300); }
+    for (let index = 0; index < attempts; index += 1) { if (controls.current[taskId]?.stopped) return false; result = await withActionLock(() => detectorCall(parsed.command, parsed.target), taskId); if (result) break; if (index + 1 < attempts) await sleep(300); }
     if (parsed.condition !== null) return result === Boolean(parsed.condition) ? executeCommand(parsed.action, taskId) : false;
     return result;
   };
