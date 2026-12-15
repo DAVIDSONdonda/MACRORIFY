@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  BackHandler,
   Image,
   NativeEventEmitter,
   NativeModules,
@@ -99,9 +100,23 @@ export default function App() {
     setTasks((current) => current.map((task) => task.id === selectedTaskId ? { ...task, script: taskScript } : task));
     setSelectedTaskId(null);
   };
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (selectedTaskId) {
+        closeTaskEditor();
+        return true;
+      }
+      if (page !== 'home') {
+        setPage('home');
+        return true;
+      }
+      return false;
+    });
+    return () => subscription.remove();
+  }, [page, selectedTaskId, taskScript]);
 
-  const Header = ({ title, subtitle }) => (
-    <View style={styles.header}><TouchableOpacity onPress={() => setPage('home')}><Text style={styles.back}>‹</Text></TouchableOpacity><View style={styles.headerText}><Text style={styles.title}>{title}</Text><Text style={styles.subtitle}>{subtitle}</Text></View></View>
+  const Header = ({ title, subtitle, onBack }) => (
+    <View style={styles.header}><TouchableOpacity onPress={onBack || (() => setPage('home'))}><Text style={styles.back}>‹</Text></TouchableOpacity><View style={styles.headerText}><Text style={styles.title}>{title}</Text><Text style={styles.subtitle}>{subtitle}</Text></View></View>
   );
 
   const renderHome = () => (
@@ -117,7 +132,7 @@ export default function App() {
   );
 
   const renderTasks = () => (
-    <ScrollView contentContainerStyle={styles.content}>{selectedTaskId ? <><Header title={tasks.find((task) => task.id === selectedTaskId)?.name || 'TACHE'} subtitle="Éditeur du script de la tâche" /><View style={styles.taskEditor}><Text style={styles.editorLabel}>SCRIPT DE LA TACHE</Text><TextInput value={taskScript} onChangeText={setTaskScript} style={styles.scriptInput} placeholder="Éditez ici le script de votre tâche..." placeholderTextColor="#64748b" multiline textAlignVertical="top" /><TouchableOpacity style={styles.addButton} onPress={closeTaskEditor}><Text style={styles.buttonText}>← Retour à la liste des tâches</Text></TouchableOpacity></View></> : <><Header title="LISTE DES TACHES" subtitle="Tâches enregistrées" /><TouchableOpacity style={styles.addButton} onPress={addTask}><Text style={styles.buttonText}>＋ Ajouter une tâche</Text></TouchableOpacity>{tasks.map((task) => <TouchableOpacity key={task.id} style={styles.taskRow} onPress={() => openTask(task)}><View style={styles.taskIcon}><Text style={styles.taskIconLabel}>✓</Text></View><Text style={styles.taskName}>{task.name}</Text><Text style={styles.taskArrow}>›</Text></TouchableOpacity>)}</>}</ScrollView>
+    <ScrollView contentContainerStyle={styles.content}>{selectedTaskId ? <><Header title={tasks.find((task) => task.id === selectedTaskId)?.name || 'TACHE'} subtitle="Éditeur du script de la tâche" onBack={closeTaskEditor} /><View style={styles.taskEditor}><Text style={styles.editorLabel}>SCRIPT DE LA TACHE</Text><TextInput value={taskScript} onChangeText={setTaskScript} style={styles.scriptInput} placeholder="Éditez ici le script de votre tâche..." placeholderTextColor="#64748b" multiline textAlignVertical="top" /><TouchableOpacity style={styles.addButton} onPress={closeTaskEditor}><Text style={styles.buttonText}>← Retour à la liste des tâches</Text></TouchableOpacity></View></> : <><Header title="LISTE DES TACHES" subtitle="Tâches enregistrées" /><TouchableOpacity style={styles.addButton} onPress={addTask}><Text style={styles.buttonText}>＋ Ajouter une tâche</Text></TouchableOpacity>{tasks.map((task) => <TouchableOpacity key={task.id} style={styles.taskRow} onPress={() => openTask(task)}><View style={styles.taskIcon}><Text style={styles.taskIconLabel}>✓</Text></View><Text style={styles.taskName}>{task.name}</Text><Text style={styles.taskArrow}>›</Text></TouchableOpacity>)}</>}</ScrollView>
   );
 
   return <SafeAreaView style={styles.safeArea}><StatusBar barStyle="light-content" backgroundColor="#0b1220" />{page === 'home' ? renderHome() : page === 'images' ? renderImages() : page === 'tasks' ? renderTasks() : renderTexts()}{error ? <Text style={styles.error}>{error}</Text> : null}</SafeAreaView>;
